@@ -536,6 +536,8 @@ static void setCoverShown(BOOL shown, BOOL animated) {
     fadeCoverMask(covers, mask, 0, animated, nil);
 }
 
+static BOOL sg_mvShowing;
+
 void SGRPlayerMotionFieldLaidOut(void) {
     layOut();
     setCoverShown(sg_motion == nil && !sg_mvShowing, NO);
@@ -615,7 +617,6 @@ UIView *SGRPlayerMotionPreview(void (^arrived)(void)) {
 }
 
 static SGMotionFollower *sg_follower;
-static BOOL sg_mvShowing;
 
 // Spotify's units that are showing its music video, held weakly: one that goes without saying so lets go.
 static NSHashTable *sg_videos;

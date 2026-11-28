@@ -30,7 +30,7 @@ static NSURL *appendRangeParam(NSURL *baseURL, int64_t start, int64_t end) {
     NSString *abs = baseURL.absoluteString;
     if (!abs.length) return baseURL;
     NSString *sep = [abs containsString:@"?"] ? @"&" : @"?";
-    NSString *withRange = [NSString stringWithFormat:@"%@%@range=%lld-%lld", abs, sep, start, end];
+    NSString *withRange = [NSString stringWithFormat:@"%@%@range=%lld-%lld", abs, sep, (long long)start, (long long)end];
     return [NSURL URLWithString:withRange] ?: baseURL;
 }
 
@@ -319,7 +319,7 @@ static NSArray<NSValue *> *parseSidxSegments(NSData *data, int64_t indexStart, i
                 NSInteger code = http ? http.statusCode : -1;
                 NSError *outErr = err ?: [NSError errorWithDomain:@"SGYTLoader" code:code userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"HTTP %ld loading audio/video range", (long)code]}];
                 SGYouTubeLog(@"chunk fetch failed (itag=%ld chunk=%lld HTTP %ld): %@",
-                             (long)self->_variant.itag, chunkIdx, (long)code, outErr.localizedDescription ?: @"");
+                             (long)self->_variant.itag, (long long)chunkIdx, (long)code, outErr.localizedDescription ?: @"");
                 for (void (^cb)(NSData *, NSError *) in cbs) cb(nil, outErr);
                 return;
             }
