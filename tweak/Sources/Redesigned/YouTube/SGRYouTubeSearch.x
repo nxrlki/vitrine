@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import "Core/SGCore.h"
+#import "Settings/SGPageStyle.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Redesigned/Search/Search.h"
 #import "Shared/YouTube/SGYouTube.h"
@@ -365,14 +366,18 @@ static void ytLoadCellThumb(UIImageView *iv, NSURL *url, NSString *videoID) {
 
     NSArray<NSString *> *presets = @[@"Ado", @"YOASOBI", @"Vocaloid", @"DECO*27", @"Hatsune Miku", @"Official MV"];
     for (NSString *tag in presets) {
-        UIButton *chip = [UIButton buttonWithType:UIButtonTypeSystem];
-        [chip setTitle:tag forState:UIControlStateNormal];
-        [chip setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        chip.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        UIButtonConfiguration *chipCfg = [UIButtonConfiguration plainButtonConfiguration];
+        chipCfg.baseForegroundColor = UIColor.whiteColor;
+        chipCfg.contentInsets = NSDirectionalEdgeInsetsMake(6, 12, 6, 12);
+        chipCfg.attributedTitle = [[NSAttributedString alloc] initWithString:tag attributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold],
+            NSForegroundColorAttributeName: UIColor.whiteColor,
+        }];
+        UIButton *chip = [UIButton buttonWithConfiguration:chipCfg primaryAction:nil];
+        chip.accessibilityIdentifier = tag;
         chip.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
         chip.layer.cornerRadius = 15;
         chip.layer.cornerCurve = kCACornerCurveContinuous;
-        chip.contentEdgeInsets = UIEdgeInsetsMake(6, 12, 6, 12);
         [chip addTarget:self action:@selector(presetChipTapped:) forControlEvents:UIControlEventTouchUpInside];
         [chipsRow addArrangedSubview:chip];
     }
@@ -432,7 +437,7 @@ static void ytLoadCellThumb(UIImageView *iv, NSURL *url, NSString *videoID) {
 }
 
 - (void)presetChipTapped:(UIButton *)sender {
-    NSString *tag = [sender titleForState:UIControlStateNormal];
+    NSString *tag = sender.accessibilityIdentifier ?: sender.configuration.attributedTitle.string;
     if (!tag.length) return;
     _searchBar.text = tag;
     [_searchBar resignFirstResponder];
@@ -466,6 +471,7 @@ static void ytLoadCellThumb(UIImageView *iv, NSURL *url, NSString *videoID) {
 
 void SGRPresentYouTubeSearch(UIViewController *presenter) {
     UIViewController *host = presenter ?: SGTopController();
+    while (host.presentedViewController) host = host.presentedViewController;
     if (!host) return;
     SGRYouTubeSearchSheetController *vc = [SGRYouTubeSearchSheetController new];
     vc.modalPresentationStyle = UIModalPresentationPageSheet;
@@ -477,6 +483,7 @@ void SGRPresentYouTubeSearch(UIViewController *presenter) {
         sheet.preferredCornerRadius = 28;
     }
     SGPresentDark(vc);
+    [host presentViewController:vc animated:YES completion:nil];
 }
 
 #pragma mark - Browse Page Header Entry (Search Tab)
