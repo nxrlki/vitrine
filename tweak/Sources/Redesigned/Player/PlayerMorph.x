@@ -300,6 +300,25 @@ static CGFloat screenRadius(void) {
     [CATransaction commit];
 }
 
+// Applying and removing overlay.layer.mask on a mounted hierarchy on iOS 26/27 detaches UIGlassEffect
+// backdrop lenses inside UIVisualEffectView descendants; when an interactive close cancels and the
+// player stays in window, re-seating .effect restores every glass blob immediately.
+static void refreshGlassEffectsInView(UIView *root) {
+    if (!root || root.hidden || root.alpha < 0.01) return;
+    if ([root isKindOfClass:UIVisualEffectView.class]) {
+        UIVisualEffectView *vev = (UIVisualEffectView *)root;
+        UIVisualEffect *eff = vev.effect;
+        if (eff) {
+            vev.effect = nil;
+            vev.effect = eff;
+        }
+        return;
+    }
+    for (UIView *sub in root.subviews) {
+        refreshGlassEffectsInView(sub);
+    }
+}
+
 - (void)tearDown {
     _tornDown = YES;
     UIView *overlay = _overlay;
@@ -321,6 +340,11 @@ static CGFloat screenRadius(void) {
     [_sheet removeFromSuperview];
     [_cover removeFromSuperview];
     [CATransaction commit];
+    if (overlay && overlay.window) {
+        [UIView performWithoutAnimation:^{
+            refreshGlassEffectsInView(overlay);
+        }];
+    }
     if (_coverHidden) SGRPlayerSetCoverHidden(NO);
     _coverHidden = NO;
     _cover = nil;
@@ -413,8 +437,8 @@ static void runAtSpeed(CALayer *layer, float speed) {
     self.lastT = rest > 0 ? MIN(1, MAX(0, 1 - y / rest)) : 1;
     [self.morph apply:self.lastT];
     BOOL interactive = self.context.isInteractive;
-    // A close dragged by a finger runs faster from the moment it is let go.
-    if (self.closing && self.wasInteractive && !interactive && !self.sped) {
+    // A close dragged by a finger runs faster from the moment it is let go (unless cancelled).
+    if (self.closing && !self.context.transitionWasCancelled && self.wasInteractive && !interactive && !self.sped) {
         runAtSpeed(container.layer, kCloseSpeed);
         self.sped = YES;
     }
@@ -431,14 +455,30 @@ static void runAtSpeed(CALayer *layer, float speed) {
     self.lastTick = now;
     if (self.still >= 3 || now - self.settledSince > kGiveUp) [self finish];
 }
+static char kFollowerKey;
+static char kOverlayFollowerKey;
+
+// Back to normal layer clock when finished or cancelled.
 - (void)finish {
     if (!self.link) return;
     static NSUInteger logged;
     if (logged++ < 3) SGLog(@"player morph: let go after %.2f s still, %@", CACurrentMediaTime() - self.settledSince, self.still >= 3 ? @"settled" : @"given up");
     [self.link invalidate];
     self.link = nil;
-    // Back to 1 from where its animations are, so a close Spotify has not finished does not jump back.
-    if (self.sped) runAtSpeed(self.container.layer, 1);
+    UIView *overlay = self.overlay;
+    if (overlay && objc_getAssociatedObject(overlay, &kOverlayFollowerKey) == self) {
+        objc_setAssociatedObject(overlay, &kOverlayFollowerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (self.sped) {
+        CALayer *cl = self.container.layer;
+        if (self.context.transitionWasCancelled || !overlay || overlay.layer.animationKeys.count == 0) {
+            cl.speed = 1;
+            cl.timeOffset = 0;
+            cl.beginTime = 0;
+        } else {
+            runAtSpeed(cl, 1);
+        }
+    }
     // Whether a close in a Jam ends at t 0: Spotify parks the player at its bar frame's top, the strip's, and restY is the card's.
     if (self.closing && self.morph.masksStrip) {
         static dispatch_once_t once;
@@ -456,8 +496,6 @@ static id ivarOf(id object, const char *name) {
     Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
     return ivar ? object_getIvar(object, ivar) : nil;
 }
-
-static char kFollowerKey;
 
 // A CGRect a Swift object keeps, read at its ivar's offset; CGRectNull without that ivar, or when it cannot be a CGRect
 // (an Objective-C type other than one, or too little room in the object), and the class's ivars are then logged once.
@@ -488,6 +526,8 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
     if (!overlay || overlay.superview != container) return;
     SGRMorphFollower *old = objc_getAssociatedObject(transition, &kFollowerKey);
     [old finish];
+    SGRMorphFollower *oldOnOverlay = objc_getAssociatedObject(overlay, &kOverlayFollowerKey);
+    if (oldOnOverlay && oldOnOverlay != old) [oldOnOverlay finish];
     SGRPlayerMorph *morph = [[SGRPlayerMorph alloc] initWithContainer:container overlay:overlay bar:ivarOf(transition, "npbSnapshotView") barRest:CGRectZero];
     if (!morph) return;
     [morph followFrom:ivarOf(transition, "npbView")];
@@ -514,6 +554,7 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
     follower.link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
     [follower.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     objc_setAssociatedObject(transition, &kFollowerKey, follower, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(overlay, &kOverlayFollowerKey, follower, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [follower tick:follower.link];
     static NSUInteger logged;
     if (logged++ < 3) SGLog(@"player morph: follows CompactOverlayTransition (%@)", to.isBeingPresented ? @"open" : @"close");

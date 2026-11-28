@@ -178,8 +178,9 @@ static void processBuffer(SGDSPEngine *engine, AudioUnitRenderActionFlags *flags
 
 static _Atomic(SGAudioOutputReader) sg_reader, sg_secondaryReader;
 static _Atomic(SGDSPEngine *) sg_extEngine;
-static atomic_bool sg_extRunning, sg_extActive;
+static atomic_bool sg_extRunning, sg_extActive, sg_muteSpotify;
 static float sg_mono[kScratchFrames], sg_extMono[kScratchFrames];
+static float sg_muteGain = 1.0f;
 
 void SGAudioSetOutputReader(SGAudioOutputReader reader) {
     atomic_store_explicit(&sg_reader, reader, memory_order_release);
@@ -187,6 +188,53 @@ void SGAudioSetOutputReader(SGAudioOutputReader reader) {
 
 void SGAudioSetSecondaryReader(SGAudioOutputReader reader) {
     atomic_store_explicit(&sg_secondaryReader, reader, memory_order_release);
+}
+
+void SGDSPSetMuteSpotifyOutput(BOOL muted) {
+    atomic_store_explicit(&sg_muteSpotify, muted ? true : false, memory_order_release);
+}
+
+static void muteSpotifyBuffer(AudioUnitRenderActionFlags *flags, UInt32 frames, AudioBufferList *data) {
+    BOOL wantMute = atomic_load_explicit(&sg_muteSpotify, memory_order_acquire);
+    if (!wantMute && sg_muteGain >= 0.9999f) {
+        sg_muteGain = 1.0f;
+        return;
+    }
+    uint64_t layout = atomic_load_explicit(&sg_layout, memory_order_relaxed);
+    UInt32 formatFlags = (UInt32)layout;
+    UInt32 channels = (UInt32)(layout >> 32) & 0xffff;
+    UInt32 bytes = (UInt32)(layout >> 48);
+    BOOL isFloat = (formatFlags & kAudioFormatFlagIsFloat) != 0;
+    BOOL split = (formatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    double rate = loadDouble(&sg_rateBits);
+
+    float target = wantMute ? 0.0f : 1.0f;
+    float from = sg_muteGain;
+    float maxStep = (rate > 0) ? (float)(frames / (0.02 * rate)) : 1.0f;
+    float to = from + fmaxf(-maxStep, fminf(target - from, maxStep));
+    sg_muteGain = to;
+
+    if ((bytes != 2 && bytes != 4) || channels < 1 || !laidOut(data, frames, channels, bytes, split)) return;
+    if (from <= 0.0001f && to <= 0.0001f) {
+        for (UInt32 b = 0; b < data->mNumberBuffers; b++) {
+            if (data->mBuffers[b].mData) memset(data->mBuffers[b].mData, 0, data->mBuffers[b].mDataByteSize);
+        }
+        *flags |= kAudioUnitRenderAction_OutputIsSilence;
+        return;
+    }
+    if (*flags & kAudioUnitRenderAction_OutputIsSilence) return;
+    for (UInt32 b = 0; b < data->mNumberBuffers; b++) {
+        AudioBuffer *buffer = &data->mBuffers[b];
+        UInt32 ch = MAX(buffer->mNumberChannels, 1u);
+        UInt32 samples = buffer->mDataByteSize / bytes;
+        if (!buffer->mData || samples < frames * ch) continue;
+        for (UInt32 i = 0; i < frames * ch; i++) {
+            float gain = from + (to - from) * (float)(i / ch) / (float)frames;
+            if (bytes == 2) ((int16_t *)buffer->mData)[i] = (int16_t)(((int16_t *)buffer->mData)[i] * gain);
+            else if (isFloat) ((float *)buffer->mData)[i] *= gain;
+            else ((int32_t *)buffer->mData)[i] = (int32_t)(((int32_t *)buffer->mData)[i] * (double)gain);
+        }
+    }
 }
 
 // The buffer, as the effects left it, mixed to mono for the readers: its first two channels, or its one.
@@ -227,6 +275,7 @@ static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const 
         : atomic_load_explicit(&sg_reader, memory_order_acquire);
     SGAudioOutputReader secondary = atomic_load_explicit(&sg_secondaryReader, memory_order_acquire);
     if (reader || secondary) readOut(reader, secondary, *flags, frames, data);
+    muteSpotifyBuffer(flags, frames, data);
     return noErr;
 }
 
@@ -294,6 +343,7 @@ static void listenTo(AudioUnit unit) {
     if (!unit) return;
     AudioUnitRemoveRenderNotify(unit, rendered, unit);
     if (!readFormat(unit)) return;
+    sg_muteGain = atomic_load_explicit(&sg_muteSpotify, memory_order_acquire) ? 0.0f : 1.0f;
     // The sound held from before the output stopped, or from another output, would play first; the stream
     // starts over instead.
     SGDSPEngine *engine = atomic_load(&sg_engine);

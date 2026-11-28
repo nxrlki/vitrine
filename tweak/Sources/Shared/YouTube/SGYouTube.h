@@ -23,7 +23,7 @@ typedef NS_ENUM(NSInteger, SGYouTubeQualityTier) {
 
 typedef NS_ENUM(NSInteger, SGYouTubeMVAudioMode) {
     SGYouTubeMVAudioTrack = 0, // Keep Spotify's audio stream; play muted YouTube video in sync
-    SGYouTubeMVAudioVideo = 1, // Pause Spotify; play YouTube audio through loudnessDb pre-gain + SGDSPEngine
+    SGYouTubeMVAudioVideo = 1, // Mute Spotify output while keeping Spotify's transport synced; play YouTube audio through loudnessDb pre-gain + SGDSPEngine
 };
 
 @interface SGYouTubeCandidate : NSObject
@@ -97,6 +97,7 @@ void SGYouTubeSearch(NSString *query, NSUInteger limit,
                      void (^completion)(NSArray<SGYouTubeCandidate *> *results, NSError *error));
 void SGYouTubeResolve(NSString *videoID,
                       void (^completion)(SGYouTubeResolvedVideo *resolved, NSError *error));
+void SGYouTubeInvalidateCacheForVideo(NSString *videoID);
 AVURLAsset *SGYouTubeAssetForVariant(SGYouTubeStreamVariant *variant, NSString *userAgent);
 void SGYouTubeProbeVariant(SGYouTubeStreamVariant *variant, NSString *userAgent,
                            void (^completion)(BOOL ok, NSInteger statusCode, NSInteger segmentCount, NSString *detail));

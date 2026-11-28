@@ -186,19 +186,35 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 @property (nonatomic, readwrite) double manualNudge;
 @property (nonatomic, readwrite) BOOL offsetSynced;
 @property (nonatomic, readwrite) double videoAspectRatio;
+- (void)startInternalWithMatch:(SGYouTubeMatch *)match isRetry:(BOOL)isRetry;
+- (void)stopYouTubeAudio;
+- (void)seekVideoToSeconds:(double)rawTarget accurate:(BOOL)accurate;
+- (void)seekAudioToSeconds:(double)rawTarget completion:(void (^)(void))done;
+- (double)clampedMediaTarget:(double)rawTarget;
+- (void)postStateChanged;
 @end
 
 @implementation SGMVSyncController {
     AVPlayer *_audioPlayer;
     AVPlayerItem *_observedVideoItem;
+    AVPlayerItem *_observedAudioItem;
     id _audioEndObserver;
     NSTimer *_syncTimer;
     NSUInteger _generation;
+    NSUInteger _audioSwitchToken;
     BOOL _inBackground;
     BOOL _correlating;
     BOOL _pendingFromSpotify;
     double _pendingTargetPos;
     double _trackDuration;
+    BOOL _videoSeeking;
+    double _queuedVideoSeekTarget;
+    CFAbsoluteTime _videoSeekStartedAt;
+    BOOL _audioSeeking;
+    double _queuedAudioSeekTarget;
+    CFAbsoluteTime _audioSeekStartedAt;
+    double _lastSpotifyPos;
+    BOOL _retriedResolveOnError;
 }
 
 + (instancetype)shared {
@@ -212,6 +228,9 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     if (!(self = [super init])) return nil;
     _videoAspectRatio = 16.0 / 9.0;
     _audioMode = (SGYouTubeMVAudioMode)SGInt(SGKeyYouTubeAudioMode, SGYouTubeMVAudioTrack);
+    _queuedVideoSeekTarget = NAN;
+    _queuedAudioSeekTarget = NAN;
+    _lastSpotifyPos = NAN;
     SGAddPlayerStateObserver(self);
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self didEnterBackground]; });
@@ -226,6 +245,8 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 
 - (void)dealloc {
     [self unobserveVideoItem];
+    [self unobserveAudioItem];
+    SGDSPSetMuteSpotifyOutput(NO);
     if (_audioEndObserver) {
         [NSNotificationCenter.defaultCenter removeObserver:_audioEndObserver];
         _audioEndObserver = nil;
@@ -241,18 +262,37 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     }
 }
 
+- (void)unobserveAudioItem {
+    if (_observedAudioItem) {
+        @try {
+            [_observedAudioItem removeObserver:self forKeyPath:@"status"];
+        } @catch (NSException *ignored) {}
+        _observedAudioItem = nil;
+    }
+}
+
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if ([keyPath isEqualToString:@"status"] && [object isKindOfClass:AVPlayerItem.class]) {
         AVPlayerItem *item = (AVPlayerItem *)object;
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (item == self->_observedAudioItem && item == self->_audioPlayer.currentItem && self.active) {
+                if (item.status == AVPlayerItemStatusFailed) {
+                    SGYouTubeLog(@"YT Audio item failed: %@", item.error);
+                    self.audioMode = SGYouTubeMVAudioTrack;
+                    [self stopYouTubeAudio];
+                    [self postStateChanged];
+                }
+                return;
+            }
             if (item != self->_observedVideoItem || item != self->_videoPlayer.currentItem || !self.active) return;
             if (item.status == AVPlayerItemStatusReadyToPlay) {
                 self.loading = NO;
                 self.lastError = nil;
+                self->_retriedResolveOnError = NO;
                 double pos = self->_pendingFromSpotify
                     ? MAX(0, [self currentPlaybackTimeSeconds] + self.introOffset + self.manualNudge)
                     : MAX(0, self->_pendingTargetPos);
-                [self.videoPlayer seekToTime:CMTimeMakeWithSeconds(pos, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+                [self seekVideoToSeconds:pos accurate:YES];
                 if (![self isPaused] && self.surfaceVisible && !self->_inBackground) {
                     [self.videoPlayer play];
                 } else {
@@ -261,6 +301,14 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
                 SGYouTubeLog(@"MV ready (%ldp) at %.1fs", (long)self.activeHeight, pos);
                 [self postStateChanged];
             } else if (item.status == AVPlayerItemStatusFailed) {
+                if (!self->_retriedResolveOnError && self.activeMatch.videoID.length) {
+                    self->_retriedResolveOnError = YES;
+                    SGYouTubeLog(@"MV retrying fresh extraction after %ldp error: %@",
+                                 (long)self.activeHeight, item.error.localizedDescription ?: @"");
+                    SGYouTubeInvalidateCacheForVideo(self.activeMatch.videoID);
+                    [self startInternalWithMatch:self.activeMatch isRetry:YES];
+                    return;
+                }
                 self.loading = NO;
                 self.lastError = item.error.localizedDescription ?: @"Video stream failed";
                 SGYouTubeLog(@"MV playback failed (%ldp): %@", (long)self.activeHeight, item.error);
@@ -290,6 +338,7 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         if (_currentTrackURI) {
             _currentTrackURI = nil;
             _currentTrackMatch = nil;
+            _lastSpotifyPos = NAN;
             [self postMatchUpdated];
         }
         return;
@@ -299,6 +348,8 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         _currentTrackURI = [uri copy];
         _currentTrackMatch = nil;
         _trackDuration = state.duration;
+        _lastSpotifyPos = NAN;
+        _retriedResolveOnError = NO;
         if (_active) [self stopRestoringSpotify:NO];
 
         if (!SGEnabled(SGKeyYouTubeEnabled)) {
@@ -329,16 +380,34 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         _trackDuration = state.duration;
     }
 
-    if (_active && _audioMode == SGYouTubeMVAudioTrack) {
-        [self syncVideoTick];
+    double spPos = [self spotifyPositionSeconds];
+    if (_active) {
+        if ([self spotifyIsPaused]) {
+            [_videoPlayer pause];
+            if (_audioMode == SGYouTubeMVAudioVideo) [_audioPlayer pause];
+        } else {
+            BOOL jumped = isfinite(_lastSpotifyPos) && fabs(spPos - _lastSpotifyPos) > 0.75;
+            if (jumped) {
+                double mediaTarget = spPos + _introOffset + _manualNudge;
+                [self seekVideoToSeconds:mediaTarget accurate:YES];
+                if (_audioMode == SGYouTubeMVAudioVideo) [self seekAudioToSeconds:mediaTarget completion:nil];
+            }
+            [self syncVideoTick];
+        }
     }
+    _lastSpotifyPos = spPos;
 }
 
 #pragma mark - Start / Stop
 
 - (void)startForCurrentTrackWithMatch:(SGYouTubeMatch *)match {
+    [self startInternalWithMatch:match isRetry:NO];
+}
+
+- (void)startInternalWithMatch:(SGYouTubeMatch *)match isRetry:(BOOL)isRetry {
     if (!match.videoID.length || !SGEnabled(SGKeyYouTubeEnabled)) return;
     [self tearDownPlayers];
+    if (!isRetry) _retriedResolveOnError = NO;
 
     _generation++;
     NSUInteger gen = _generation;
@@ -372,7 +441,7 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         [strong startSyncTimer];
         [strong postStateChanged];
 
-        if (!strong.offsetSynced && strong->_audioMode == SGYouTubeMVAudioTrack &&
+        if (!strong.offsetSynced &&
             strong->_trackDuration > 20 && fabs(resolved.durationSeconds - strong->_trackDuration) > 2.0 &&
             resolved.lowAudioStream.url) {
             [strong runIntroOffsetCorrelationForGen:gen];
@@ -428,7 +497,7 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     if (!videoVar && _resolved.hlsURL) {
         vItem.preferredMaximumResolution = CGSizeMake(maxHeight * 16.0 / 9.0, maxHeight);
     }
-    vItem.preferredForwardBufferDuration = 8.0;
+    vItem.preferredForwardBufferDuration = 6.0;
 
     if (!(videoVar.width > 0 && videoVar.height > 0)) {
         __weak SGMVSyncController *weakSelf = self;
@@ -449,92 +518,115 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     }
 
     [self unobserveVideoItem];
+    _videoSeeking = NO;
+    _queuedVideoSeekTarget = NAN;
     if (!_videoPlayer) {
         _videoPlayer = [AVPlayer playerWithPlayerItem:vItem];
         _videoPlayer.muted = YES;
-        _videoPlayer.automaticallyWaitsToMinimizeStalling = NO;
+        _videoPlayer.automaticallyWaitsToMinimizeStalling = YES;
     } else {
         [_videoPlayer replaceCurrentItemWithPlayerItem:vItem];
         _videoPlayer.muted = YES;
+        _videoPlayer.automaticallyWaitsToMinimizeStalling = YES;
     }
     _observedVideoItem = vItem;
     [vItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:nil];
 
-    [_videoPlayer seekToTime:CMTimeMakeWithSeconds(targetPos, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    [self seekVideoToSeconds:targetPos accurate:YES];
 
     if (_audioMode == SGYouTubeMVAudioVideo && _resolved.audioStream.url) {
         [self startYouTubeAudioAtSeconds:targetPos];
     } else {
         [self stopYouTubeAudio];
-        if (![self spotifyIsPaused] && _surfaceVisible && !_inBackground) [_videoPlayer play];
-        else [_videoPlayer pause];
     }
+    if (![self spotifyIsPaused] && _surfaceVisible && !_inBackground) [_videoPlayer play];
+    else [_videoPlayer pause];
 }
 
 - (void)startYouTubeAudioAtSeconds:(double)seconds {
     if (!_resolved.audioStream.url) {
         _audioMode = SGYouTubeMVAudioTrack;
+        SGDSPSetMuteSpotifyOutput(NO);
         return;
     }
-    id player = SGPlayer();
-    if ([player respondsToSelector:@selector(pause:)] && ![self spotifyIsPaused]) {
-        [(id<SPTPlayer>)player pause:nil];
-    }
 
+    NSUInteger token = ++_audioSwitchToken;
+    [self unobserveAudioItem];
     if (_audioEndObserver) {
         [NSNotificationCenter.defaultCenter removeObserver:_audioEndObserver];
         _audioEndObserver = nil;
     }
+    _audioSeeking = NO;
+    _queuedAudioSeekTarget = NAN;
 
     AVURLAsset *aAsset = SGYouTubeAssetForVariant(_resolved.audioStream, _resolved.userAgent);
     AVPlayerItem *aItem = [AVPlayerItem playerItemWithAsset:aAsset];
+    aItem.preferredForwardBufferDuration = 6.0;
     double loudness = _resolved.loudnessDB;
     __weak SGMVSyncController *weakSelf = self;
+
+    _observedAudioItem = aItem;
+    [aItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionNew context:nil];
+
     _audioEndObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
                                                                        object:aItem
                                                                         queue:nil
                                                                    usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{
             SGMVSyncController *strong = weakSelf;
-            if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo) return;
-            [strong stopRestoringSpotify:NO];
-            id p = SGPlayer();
-            if ([p respondsToSelector:@selector(skipToNextTrackWithOptions:)]) {
-                [(id<SPTPlayer>)p skipToNextTrackWithOptions:nil];
-            }
+            if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo || strong->_audioSwitchToken != token) return;
+            // If MV ends earlier than Spotify's track, unmute Spotify cleanly rather than cutting off the track.
+            [strong stopYouTubeAudio];
+            strong.audioMode = SGYouTubeMVAudioTrack;
+            [strong postStateChanged];
         });
     }];
+
+    if (!_audioPlayer) {
+        _audioPlayer = [AVPlayer playerWithPlayerItem:aItem];
+        _audioPlayer.automaticallyWaitsToMinimizeStalling = YES;
+    } else {
+        [_audioPlayer replaceCurrentItemWithPlayerItem:aItem];
+        _audioPlayer.automaticallyWaitsToMinimizeStalling = YES;
+    }
+    _audioPlayer.muted = NO;
 
     [aAsset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
         AVAssetTrack *track = tracks.firstObject;
         AVMutableAudioMix *mix = buildAudioMixForTrack(track, loudness);
         dispatch_async(dispatch_get_main_queue(), ^{
             SGMVSyncController *strong = weakSelf;
-            if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo) return;
+            if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo || strong->_audioSwitchToken != token) return;
             if (mix) aItem.audioMix = mix;
+            SGDSPSetExternalActive(YES);
             [AVAudioSession.sharedInstance setActive:YES error:nil];
-            [strong->_audioPlayer seekToTime:CMTimeMakeWithSeconds(seconds, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-            [strong->_audioPlayer play];
-            if (strong.surfaceVisible && !strong->_inBackground) [strong.videoPlayer play];
+            double liveTarget = [strong clampedMediaTarget:[strong spotifyPositionSeconds] + strong.introOffset + strong.manualNudge];
+            [strong seekAudioToSeconds:liveTarget completion:^{
+                if (!strong.active || strong.audioMode != SGYouTubeMVAudioVideo || strong->_audioSwitchToken != token) return;
+                SGDSPSetMuteSpotifyOutput(YES);
+                if (![strong spotifyIsPaused]) {
+                    [strong->_audioPlayer play];
+                } else {
+                    [strong->_audioPlayer pause];
+                }
+                [strong postStateChanged];
+            }];
         });
     }];
-
-    if (!_audioPlayer) {
-        _audioPlayer = [AVPlayer playerWithPlayerItem:aItem];
-    } else {
-        [_audioPlayer replaceCurrentItemWithPlayerItem:aItem];
-    }
-    _audioPlayer.muted = NO;
-    SGDSPSetExternalActive(YES);
 }
 
 - (void)stopYouTubeAudio {
+    _audioSwitchToken++;
+    [self unobserveAudioItem];
     if (_audioEndObserver) {
         [NSNotificationCenter.defaultCenter removeObserver:_audioEndObserver];
         _audioEndObserver = nil;
     }
+    _audioSeeking = NO;
+    _queuedAudioSeekTarget = NAN;
     [_audioPlayer pause];
     [_audioPlayer replaceCurrentItemWithPlayerItem:nil];
+    SGDSPSetMuteSpotifyOutput(NO);
     SGDSPSetExternalActive(NO);
 }
 
@@ -542,6 +634,9 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     [_syncTimer invalidate];
     _syncTimer = nil;
     [self unobserveVideoItem];
+    _videoSeeking = NO;
+    _queuedVideoSeekTarget = NAN;
+    _lastSpotifyPos = NAN;
     atomic_store_explicit(&sg_spArming, false, memory_order_release);
     SGAudioSetSecondaryReader(NULL);
     [self stopYouTubeAudio];
@@ -552,18 +647,11 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 
 - (void)stopRestoringSpotify:(BOOL)restoreSpotify {
     if (!_active) return;
-    double resumeTarget = MAX(0, [self currentPlaybackTimeSeconds]);
-    SGYouTubeMVAudioMode wasMode = _audioMode;
     _generation++;
     _active = NO;
     _loading = NO;
     [self tearDownPlayers];
     _activeMatch = nil;
-    if (restoreSpotify && wasMode == SGYouTubeMVAudioVideo) {
-        id player = SGPlayer();
-        if ([player respondsToSelector:@selector(seekTo:)]) [(id<SPTPlayer>)player seekTo:resumeTarget];
-        if ([player respondsToSelector:@selector(resume:)]) [(id<SPTPlayer>)player resume:nil];
-    }
     [self postStateChanged];
 }
 
@@ -572,7 +660,7 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 - (void)selectHeight:(NSInteger)height {
     if (!_active || !_resolved || height == _activeHeight) return;
     SGYouTubeLog(@"switching MV resolution to %ldp", (long)height);
-    [self configurePlayersWithMaxHeight:height startAtSpotifyPos:NO];
+    [self configurePlayersWithMaxHeight:height startAtSpotifyPos:YES];
     [self postStateChanged];
 }
 
@@ -582,20 +670,16 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         SGYouTubeLog(@"video audio mode unavailable (HLS-only stream)");
         return;
     }
-    double cur = [self currentPlaybackTimeSeconds];
     _audioMode = mode;
     if (!_active) {
         [self postStateChanged];
         return;
     }
     if (mode == SGYouTubeMVAudioVideo) {
-        [self startYouTubeAudioAtSeconds:MAX(0, cur + _introOffset + _manualNudge)];
+        double target = [self clampedMediaTarget:[self spotifyPositionSeconds] + _introOffset + _manualNudge];
+        [self startYouTubeAudioAtSeconds:target];
     } else {
-        double spTarget = MAX(0, CMTimeGetSeconds(_audioPlayer.currentTime) - _introOffset - _manualNudge);
         [self stopYouTubeAudio];
-        id player = SGPlayer();
-        if ([player respondsToSelector:@selector(seekTo:)]) [(id<SPTPlayer>)player seekTo:spTarget];
-        if ([player respondsToSelector:@selector(resume:)]) [(id<SPTPlayer>)player resume:nil];
     }
     [self postStateChanged];
 }
@@ -605,7 +689,11 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     if (_activeMatch && _currentTrackURI) {
         SGYouTubeSaveOffset(_currentTrackURI, _activeMatch.videoID, _introOffset + _manualNudge);
     }
-    if (_active) [self seekToSeconds:[self currentPlaybackTimeSeconds]];
+    if (_active) {
+        double target = [self spotifyPositionSeconds] + _introOffset + _manualNudge;
+        [self seekVideoToSeconds:target accurate:YES];
+        if (_audioMode == SGYouTubeMVAudioVideo) [self seekAudioToSeconds:target completion:nil];
+    }
     [self postStateChanged];
 }
 
@@ -616,7 +704,11 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     if (_activeMatch && _currentTrackURI) {
         SGYouTubeSaveOffset(_currentTrackURI, _activeMatch.videoID, 0);
     }
-    if (_active) [self seekToSeconds:[self currentPlaybackTimeSeconds]];
+    if (_active) {
+        double target = [self spotifyPositionSeconds];
+        [self seekVideoToSeconds:target accurate:YES];
+        if (_audioMode == SGYouTubeMVAudioVideo) [self seekAudioToSeconds:target completion:nil];
+    }
     [self postStateChanged];
 }
 
@@ -631,7 +723,84 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     }
 }
 
-#pragma mark - Drift Sync & Transport
+#pragma mark - Coalesced Seek & Single-Clock Drift Sync
+
+- (double)clampedMediaTarget:(double)rawTarget {
+    double t = isfinite(rawTarget) ? MAX(0.0, rawTarget) : 0.0;
+    if (_resolved.durationSeconds > 1.0 && t > _resolved.durationSeconds - 0.25) {
+        t = _resolved.durationSeconds - 0.25;
+    }
+    return t;
+}
+
+- (void)seekVideoToSeconds:(double)rawTarget accurate:(BOOL)accurate {
+    if (!_videoPlayer.currentItem) return;
+    double target = [self clampedMediaTarget:rawTarget];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_videoSeeking && now - _videoSeekStartedAt < 1.5) {
+        _queuedVideoSeekTarget = target;
+        return;
+    }
+    _videoSeeking = YES;
+    _queuedVideoSeekTarget = NAN;
+    _videoSeekStartedAt = now;
+    CMTime t = CMTimeMakeWithSeconds(target, 600);
+    CMTime tol = CMTimeMakeWithSeconds(accurate ? 0.05 : 0.18, 600);
+    __weak SGMVSyncController *weakSelf = self;
+    [_videoPlayer seekToTime:t toleranceBefore:tol toleranceAfter:tol completionHandler:^(BOOL finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGMVSyncController *strong = weakSelf;
+            if (!strong) return;
+            strong->_videoSeeking = NO;
+            double queued = strong->_queuedVideoSeekTarget;
+            if (isfinite(queued)) {
+                strong->_queuedVideoSeekTarget = NAN;
+                [strong seekVideoToSeconds:queued accurate:YES];
+                return;
+            }
+            if (strong.active && strong.surfaceVisible && !strong->_inBackground && ![strong spotifyIsPaused]) {
+                [strong.videoPlayer play];
+            }
+        });
+    }];
+}
+
+- (void)seekAudioToSeconds:(double)rawTarget completion:(void (^)(void))done {
+    if (!_audioPlayer.currentItem) {
+        if (done) done();
+        return;
+    }
+    double target = [self clampedMediaTarget:rawTarget];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_audioSeeking && now - _audioSeekStartedAt < 1.5) {
+        _queuedAudioSeekTarget = target;
+        if (done) done();
+        return;
+    }
+    _audioSeeking = YES;
+    _queuedAudioSeekTarget = NAN;
+    _audioSeekStartedAt = now;
+    CMTime t = CMTimeMakeWithSeconds(target, 600);
+    CMTime tol = CMTimeMakeWithSeconds(0.05, 600);
+    __weak SGMVSyncController *weakSelf = self;
+    [_audioPlayer seekToTime:t toleranceBefore:tol toleranceAfter:tol completionHandler:^(BOOL finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGMVSyncController *strong = weakSelf;
+            if (!strong) return;
+            strong->_audioSeeking = NO;
+            double queued = strong->_queuedAudioSeekTarget;
+            if (isfinite(queued)) {
+                strong->_queuedAudioSeekTarget = NAN;
+                [strong seekAudioToSeconds:queued completion:done];
+                return;
+            }
+            if (strong.active && strong.audioMode == SGYouTubeMVAudioVideo && ![strong spotifyIsPaused]) {
+                [strong->_audioPlayer play];
+            }
+            if (done) done();
+        });
+    }];
+}
 
 - (double)spotifyPositionSeconds {
     SPTPlayerState *st = SGPlayerState();
@@ -645,37 +814,18 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 }
 
 - (double)currentPlaybackTimeSeconds {
-    if (_audioMode == SGYouTubeMVAudioVideo && _audioPlayer) {
-        double t = CMTimeGetSeconds(_audioPlayer.currentTime);
-        return isfinite(t) ? MAX(0, t - _introOffset - _manualNudge) : [self spotifyPositionSeconds];
-    }
     return [self spotifyPositionSeconds];
 }
 
 - (double)currentDurationSeconds {
-    if (_audioMode == SGYouTubeMVAudioVideo && _resolved.durationSeconds > 0) return _resolved.durationSeconds;
     return _trackDuration > 0 ? _trackDuration : _resolved.durationSeconds;
 }
 
 - (BOOL)isPaused {
-    if (_audioMode == SGYouTubeMVAudioVideo && _audioPlayer) {
-        return _audioPlayer.timeControlStatus == AVPlayerTimeControlStatusPaused;
-    }
     return [self spotifyIsPaused];
 }
 
 - (void)togglePlayPause {
-    if (_audioMode == SGYouTubeMVAudioVideo && _audioPlayer) {
-        if ([self isPaused]) {
-            [_audioPlayer play];
-            if (_surfaceVisible && !_inBackground) [_videoPlayer play];
-        } else {
-            [_audioPlayer pause];
-            [_videoPlayer pause];
-        }
-        [self postStateChanged];
-        return;
-    }
     id player = SGPlayer();
     if ([self spotifyIsPaused]) [(id<SPTPlayer>)player resume:nil];
     else [(id<SPTPlayer>)player pause:nil];
@@ -683,16 +833,14 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 
 - (void)seekToSeconds:(double)seconds {
     double clamped = MAX(0, seconds);
-    double vTarget = MAX(0, clamped + _introOffset + _manualNudge);
-    if (_audioMode == SGYouTubeMVAudioVideo && _audioPlayer) {
-        CMTime t = CMTimeMakeWithSeconds(vTarget, 600);
-        [_audioPlayer seekToTime:t toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-        [_videoPlayer seekToTime:t toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-        return;
-    }
+    double vTarget = clamped + _introOffset + _manualNudge;
     id player = SGPlayer();
     if ([player respondsToSelector:@selector(seekTo:)]) [(id<SPTPlayer>)player seekTo:clamped];
-    [_videoPlayer seekToTime:CMTimeMakeWithSeconds(vTarget, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    _lastSpotifyPos = clamped;
+    [self seekVideoToSeconds:vTarget accurate:YES];
+    if (_audioMode == SGYouTubeMVAudioVideo && _audioPlayer.currentItem) {
+        [self seekAudioToSeconds:vTarget completion:nil];
+    }
 }
 
 - (void)startSyncTimer {
@@ -704,33 +852,67 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 }
 
 - (void)syncVideoTick {
-    if (!_active || !_videoPlayer.currentItem || !_surfaceVisible || _inBackground) return;
+    if (!_active) {
+        SGDSPSetMuteSpotifyOutput(NO);
+        return;
+    }
+
+    BOOL paused = [self spotifyIsPaused];
+    float baseRate = (SGPlayerState().playbackSpeed > 0.25) ? (float)SGPlayerState().playbackSpeed : 1.0f;
+
+    // 1. Keep YouTube Video Audio locked to Spotify's clock when in Video Audio mode.
+    if (_audioMode == SGYouTubeMVAudioVideo && _audioPlayer.currentItem.status == AVPlayerItemStatusReadyToPlay) {
+        if (paused) {
+            if (_audioPlayer.rate != 0) [_audioPlayer pause];
+        } else {
+            double desiredAudio = [self clampedMediaTarget:[self spotifyPositionSeconds] + _introOffset + _manualNudge];
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (_audioSeeking && now - _audioSeekStartedAt >= 1.5) _audioSeeking = NO;
+            if (!_audioSeeking) {
+                double curAudio = CMTimeGetSeconds(_audioPlayer.currentTime);
+                if (isfinite(curAudio) && fabs(curAudio - desiredAudio) > 0.45 && desiredAudio < (_resolved.durationSeconds > 1 ? _resolved.durationSeconds - 0.5 : 1e9)) {
+                    [self seekAudioToSeconds:desiredAudio completion:nil];
+                } else if (_audioPlayer.timeControlStatus == AVPlayerTimeControlStatusPaused &&
+                           desiredAudio < (_resolved.durationSeconds > 1 ? _resolved.durationSeconds - 0.5 : 1e9)) {
+                    [_audioPlayer play];
+                } else if (_audioPlayer.timeControlStatus == AVPlayerTimeControlStatusPlaying &&
+                           fabsf(_audioPlayer.rate - baseRate) > 0.01f) {
+                    _audioPlayer.rate = baseRate;
+                }
+            }
+        }
+    }
+
+    if (!_videoPlayer.currentItem || !_surfaceVisible || _inBackground) return;
     if (_videoPlayer.currentItem.status != AVPlayerItemStatusReadyToPlay) return;
 
-    BOOL paused = [self isPaused];
     if (paused) {
         if (_videoPlayer.rate != 0) [_videoPlayer pause];
         return;
     }
 
-    double target = (_audioMode == SGYouTubeMVAudioVideo && _audioPlayer)
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_videoSeeking && now - _videoSeekStartedAt >= 1.5) _videoSeeking = NO;
+    if (_videoSeeking) return;
+
+    double target = (_audioMode == SGYouTubeMVAudioVideo && _audioPlayer.currentItem.status == AVPlayerItemStatusReadyToPlay)
         ? CMTimeGetSeconds(_audioPlayer.currentTime)
-        : ([self spotifyPositionSeconds] + _introOffset + _manualNudge);
+        : [self clampedMediaTarget:[self spotifyPositionSeconds] + _introOffset + _manualNudge];
     if (!isfinite(target) || target < 0) return;
 
     double current = CMTimeGetSeconds(_videoPlayer.currentTime);
     if (!isfinite(current)) return;
 
     double drift = current - target;
-    if (fabs(drift) > 0.28) {
-        [_videoPlayer seekToTime:CMTimeMakeWithSeconds(target, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-        _videoPlayer.rate = (_audioMode == SGYouTubeMVAudioTrack && SGPlayerState().playbackSpeed > 0.25)
-            ? (float)SGPlayerState().playbackSpeed : 1.0f;
-    } else {
-        float baseRate = (_audioMode == SGYouTubeMVAudioTrack && SGPlayerState().playbackSpeed > 0.25)
-            ? (float)SGPlayerState().playbackSpeed : 1.0f;
-        float adj = baseRate * (float)fmax(0.95, fmin(1.05, 1.0 - drift * 0.6));
-        if (fabsf(_videoPlayer.rate - adj) > 0.005f) _videoPlayer.rate = adj;
+    if (fabs(drift) > 0.35) {
+        [self seekVideoToSeconds:target accurate:NO];
+    } else if (_videoPlayer.timeControlStatus == AVPlayerTimeControlStatusPaused &&
+               target < (_resolved.durationSeconds > 1 ? _resolved.durationSeconds - 0.5 : 1e9)) {
+        [_videoPlayer play];
+    } else if (_videoPlayer.timeControlStatus == AVPlayerTimeControlStatusPlaying &&
+               _videoPlayer.currentItem.isPlaybackLikelyToKeepUp) {
+        float adj = baseRate * (float)fmax(0.96, fmin(1.04, 1.0 - drift * 0.5));
+        if (fabsf(_videoPlayer.rate - adj) > 0.008f) _videoPlayer.rate = adj;
     }
 }
 
@@ -895,6 +1077,9 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
                 self.offsetSynced = YES;
                 SGYouTubeSaveOffset(trackURI, vid, bestOffset);
                 SGYouTubeLog(@"onset cross-correlation locked %@ intro offset=%.2fs (r=%.2f)", vid, bestOffset, bestCorr);
+                double aligned = [self spotifyPositionSeconds] + bestOffset + self.manualNudge;
+                [self seekVideoToSeconds:aligned accurate:YES];
+                if (self.audioMode == SGYouTubeMVAudioVideo) [self seekAudioToSeconds:aligned completion:nil];
                 [self syncVideoTick];
                 [self postStateChanged];
             } else {

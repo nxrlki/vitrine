@@ -159,3 +159,6 @@ void SGAudioSetSecondaryReader(SGAudioOutputReader reader);
 void SGDSPPrepareExternal(double sampleRate);
 void SGDSPSetExternalActive(BOOL active);
 void SGDSPProcessExternal(float *left, float *right, uint32_t frames, double sampleRate);
+// Lock-free output mute for Spotify's RemoteIO unit (with ~20 ms click-free slew) while keeping Spotify's
+// player clock and SGAudioSetSecondaryReader active during YouTube Video Audio playback. Any thread.
+void SGDSPSetMuteSpotifyOutput(BOOL muted);

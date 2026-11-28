@@ -86,11 +86,15 @@ static void updateGlassPillButton(UIButton *btn, NSString *title, NSString *symb
 }
 
 static UIButton *makeGlassCircleButton(NSString *symbolName, NSString *label) {
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.baseForegroundColor = UIColor.whiteColor;
+    cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+    cfg.preferredSymbolConfigurationForImage =
+        [UIImageSymbolConfiguration configurationWithPointSize:13.5 weight:UIImageSymbolWeightSemibold];
+    cfg.image = [UIImage systemImageNamed:symbolName];
+    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    btn.clipsToBounds = NO;
     btn.bounds = CGRectMake(0, 0, kCircleSide, kCircleSide);
-    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold];
-    [btn setImage:[UIImage systemImageNamed:symbolName withConfiguration:symCfg] forState:UIControlStateNormal];
-    btn.tintColor = UIColor.whiteColor;
     btn.accessibilityLabel = label;
     SGRGlassInside(btn, kMVGlassKey, kCircleSide);
     return btn;
@@ -492,6 +496,14 @@ static NSString *formatMMSS(double seconds) {
 
     _pickerBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
 
+    // Re-assert glass at subviews[0] after UIButtonConfiguration layout updates (SGRGlass.m:104).
+    SGRGlassCapsuleInside(_qualityBtn, kMVGlassKey, _qualityBtn.bounds.size, NO);
+    SGRGlassInside(_fullscreenBtn, kMVGlassKey, kCircleSide);
+    SGRGlassCapsuleInside(_closeBtn, kMVGlassKey, _closeBtn.bounds.size, NO);
+    SGRGlassCapsuleInside(_audioBtn, kMVGlassKey, _audioBtn.bounds.size, sync.audioMode == SGYouTubeMVAudioVideo);
+    SGRGlassInside(_nudgeBtn, kMVGlassKey, kCircleSide);
+    SGRGlassInside(_pickerBtn, kMVGlassKey, kCircleSide);
+
     _syncLabel.frame = CGRectMake(8, CGRectGetMaxY(_stripView.frame) + labelGap, MAX(0, w - 16), labelH);
 }
 
@@ -876,6 +888,12 @@ static BOOL sg_mvLandscapeShut;
     _elapsedLabel.frame = CGRectMake(left, scrubY, timeW, 24);
     _remainingLabel.frame = CGRectMake(right - timeW, scrubY, timeW, 24);
     _scrubber.frame = CGRectMake(left + timeW + 10, scrubY - 3, MAX(40, (right - timeW - 10) - (left + timeW + 10)), 30);
+
+    SGRGlassInside(_closeBtn, kMVGlassKey, kCircleSide);
+    SGRGlassCapsuleInside(_qualityBtn, kMVGlassKey, _qualityBtn.bounds.size, NO);
+    SGRGlassCapsuleInside(_audioBtn, kMVGlassKey, _audioBtn.bounds.size, [SGMVSyncController shared].audioMode == SGYouTubeMVAudioVideo);
+    SGRGlassInside(_nudgeBtn, kMVGlassKey, kCircleSide);
+    SGRGlassInside(_pickerBtn, kMVGlassKey, kCircleSide);
 }
 
 @end

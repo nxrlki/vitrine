@@ -456,9 +456,12 @@ static NSArray<NSValue *> *parseSidxSegments(NSData *data, int64_t indexStart, i
 
 AVURLAsset *SGYouTubeAssetForVariant(SGYouTubeStreamVariant *variant, NSString *userAgent) {
     if (!variant.url) return nil;
+    NSDictionary *opts = userAgent.length
+        ? @{@"AVURLAssetHTTPHeaderFieldsKey": @{@"User-Agent": userAgent}}
+        : nil;
     if (!variant.audioOnly && variant.indexRangeEnd > variant.indexRangeStart && variant.initRangeEnd >= variant.initRangeStart) {
         NSString *schemeURL = [NSString stringWithFormat:@"sgyt-hls://video/%ld/playlist.m3u8", (long)variant.itag];
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL URLWithString:schemeURL] options:nil];
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL URLWithString:schemeURL] options:opts];
         SGYTHLSResourceLoader *loader = [[SGYTHLSResourceLoader alloc] initWithVariant:variant userAgent:userAgent];
         [asset.resourceLoader setDelegate:loader queue:loader.queue];
         objc_setAssociatedObject(asset, kLoaderAssocKey, loader, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -467,7 +470,7 @@ AVURLAsset *SGYouTubeAssetForVariant(SGYouTubeStreamVariant *variant, NSString *
 
     NSString *ext = variant.audioOnly ? @"m4a" : @"mp4";
     NSString *schemeURL = [NSString stringWithFormat:@"sgyt-media://stream/%ld.%@", (long)variant.itag, ext];
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL URLWithString:schemeURL] options:nil];
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL URLWithString:schemeURL] options:opts];
     SGYTChunkedResourceLoader *loader = [[SGYTChunkedResourceLoader alloc] initWithVariant:variant userAgent:userAgent];
     [asset.resourceLoader setDelegate:loader queue:loader.queue];
     objc_setAssociatedObject(asset, kLoaderAssocKey, loader, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -500,18 +503,35 @@ void SGYouTubeProbeVariant(SGYouTubeStreamVariant *variant, NSString *userAgent,
         }
         SGYTSidxSegment seg0;
         [segs.firstObject getValue:&seg0];
+        SGYTSidxSegment segLast;
+        [segs.lastObject getValue:&segLast];
+
         int64_t probeEnd = MIN(seg0.end, seg0.start + 1023);
         NSURLRequest *segReq = requestForRange(variant.url, userAgent, seg0.start, probeEnd);
         [[loaderSession() dataTaskWithRequest:segReq completionHandler:^(NSData *sData, NSURLResponse *sResp, NSError *sErr) {
             NSHTTPURLResponse *sHttp = [sResp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)sResp : nil;
             NSInteger sCode = sHttp ? sHttp.statusCode : -1;
-            BOOL ok = !sErr && sData.length > 0 && sCode >= 200 && sCode < 300;
-            NSString *detail = ok
-                ? [NSString stringWithFormat:@"%lu segs, HTTP %ld (%lu B)", (unsigned long)segs.count, (long)sCode, (unsigned long)sData.length]
-                : (sErr.localizedDescription ?: [NSString stringWithFormat:@"Segment 0 HTTP %ld", (long)sCode]);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(ok, sCode, (NSInteger)segs.count, detail);
-            });
+            BOOL ok0 = !sErr && sData.length > 0 && sCode >= 200 && sCode < 300;
+            if (!ok0) {
+                NSString *failDetail = sErr.localizedDescription ?: [NSString stringWithFormat:@"Segment 0 HTTP %ld", (long)sCode];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, sCode, (NSInteger)segs.count, failDetail);
+                });
+                return;
+            }
+            int64_t tailStart = MAX(segLast.start, segLast.end - 1023);
+            NSURLRequest *tailReq = requestForRange(variant.url, userAgent, tailStart, segLast.end);
+            [[loaderSession() dataTaskWithRequest:tailReq completionHandler:^(NSData *tData, NSURLResponse *tResp, NSError *tErr) {
+                NSHTTPURLResponse *tHttp = [tResp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)tResp : nil;
+                NSInteger tCode = tHttp ? tHttp.statusCode : -1;
+                BOOL okTail = !tErr && tData.length > 0 && tCode >= 200 && tCode < 300;
+                NSString *detail = okTail
+                    ? [NSString stringWithFormat:@"%lu segs, head %ld / tail %ld", (unsigned long)segs.count, (long)sCode, (long)tCode]
+                    : (tErr.localizedDescription ?: [NSString stringWithFormat:@"Tail seg HTTP %ld (head %ld)", (long)tCode, (long)sCode]);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(okTail, okTail ? tCode : sCode, (NSInteger)segs.count, detail);
+                });
+            }] resume];
         }] resume];
     }] resume];
 }

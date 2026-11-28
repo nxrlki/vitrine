@@ -69,6 +69,7 @@ static NSMutableDictionary<NSString *, SGYouTubeResolvedVideo *> *sg_resolvedCac
 static NSMutableDictionary<NSString *, NSDictionary *> *sg_playerCipherCache;
 static NSString *sg_visitorData;
 static os_unfair_lock sg_clientLock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock sg_jsLock = OS_UNFAIR_LOCK_INIT;
 
 static void initClientOnce(void) {
     static dispatch_once_t once;
@@ -426,7 +427,55 @@ static NSString *balancedBraceBlockFrom(NSString *js, NSUInteger openBraceIndex)
 static NSDictionary *parseCipherFromBaseJS(NSString *js) {
     if (!js.length) return nil;
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSString *sts = firstCapture(@"signatureTimestamp:(\\d+)", js);
+    if (sts.length) out[@"sts"] = @(sts.integerValue);
 
+    // 2026+ YouTube base.js: call the internal URL builder (sets "alr":"yes" and deciphers s/n in-place)
+    // inside a lightweight JSContext shim with the full base.js player bundle evaluated once per version.
+    NSString *fnName = firstCapture(@"([A-Za-z0-9_$]+)=function\\([a-z],[a-z]=\"\"(?:,[a-z]=\"\")?\\)\\{[a-z]=new (?:g\\.)?[A-Za-z0-9_$]+\\([a-z],(?:!0|true)\\);[a-z]\\.set\\(\"alr\",\"yes\"\\)", js);
+    NSRange endRange = [js rangeOfString:@"})(_yt_player)" options:NSBackwardsSearch];
+    if (fnName.length && endRange.location != NSNotFound) {
+        NSString *shim =
+            @"globalThis.XMLHttpRequest=function(){};globalThis.XMLHttpRequest.prototype={};"
+             "globalThis.location={hash:'',host:'www.youtube.com',hostname:'www.youtube.com',href:'https://www.youtube.com/watch?v=v',origin:'https://www.youtube.com',pathname:'/watch',port:'',protocol:'https:',search:'?v=v'};"
+             "globalThis.document={createElement:function(){return{};},body:{},documentElement:{},addEventListener:function(){},currentScript:null};"
+             "globalThis.navigator={userAgent:'Mozilla/5.0'};"
+             "globalThis.self=globalThis;globalThis.window=globalThis;globalThis.window.location=globalThis.location;\n";
+        NSString *exportHook = [NSString stringWithFormat:
+            @";globalThis.__sgSolveURL=function(rawUrl,sp,sig){"
+             "var u=%@(rawUrl,sp||'sig',sig?encodeURIComponent(sig):'');"
+             "var p=Object.getPrototypeOf(u);"
+             "var ks=Object.getOwnPropertyNames(p);"
+             "for(var i=0;i<ks.length;i++){"
+             "var k=ks[i];"
+             "if(k!=='constructor'&&k!=='set'&&k!=='get'&&k!=='clone'&&typeof u[k]==='function'){"
+             "var b=u[k]();"
+             "if(typeof b==='string'&&b.indexOf('http')===0)return b;"
+             "}}return null;};",
+            fnName];
+        NSMutableString *patched = [NSMutableString stringWithCapacity:shim.length + js.length + exportHook.length + 16];
+        [patched appendString:shim];
+        [patched appendString:[js substringToIndex:endRange.location]];
+        [patched appendString:exportHook];
+        [patched appendString:[js substringFromIndex:endRange.location]];
+
+        JSContext *ctx = [JSContext new];
+        ctx.exceptionHandler = ^(JSContext *context, JSValue *exception) {
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                SGYouTubeLog(@"base.js JSContext warning: %@", exception);
+            });
+        };
+        [ctx evaluateScript:patched];
+        JSValue *solver = ctx[@"__sgSolveURL"];
+        if (solver && !solver.isUndefined && !solver.isNull) {
+            out[@"solverCtx"] = ctx;
+            SGYouTubeLog(@"base.js solver ready (fn=%@, sts=%@)", fnName, out[@"sts"] ?: @0);
+            return out;
+        }
+    }
+
+    // Legacy regex fallback
     NSString *sigName = firstCapture(@"\\b([a-zA-Z0-9$]{2,})\\s*=\\s*function\\(a\\)\\{a=a\\.split\\([\"']{2}\\);", js)
         ?: firstCapture(@"function\\s+([a-zA-Z0-9$]{2,})\\(a\\)\\{a=a\\.split\\([\"']{2}\\);", js);
     if (sigName.length) {
@@ -482,7 +531,7 @@ static NSDictionary *parseCipherFromBaseJS(NSString *js) {
             }
         }
     }
-    return out.count ? out : nil;
+    return (out[@"sigScript"] || out[@"nScript"] || out[@"solverCtx"]) ? out : nil;
 }
 
 static void fetchCipherForVideo(NSString *videoID, void (^done)(NSDictionary *cipher)) {
@@ -492,7 +541,14 @@ static void fetchCipherForVideo(NSString *videoID, void (^done)(NSDictionary *ci
        forHTTPHeaderField:@"User-Agent"];
     sendRequest(req, ^(NSData *data, NSHTTPURLResponse *resp, NSError *error) {
         NSString *html = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-        NSString *playerPath = firstCapture(@"(/s/player/[A-Za-z0-9_-]+/(?:player_ias[^\"']*|base)\\.js)", html);
+        NSString *vis = firstCapture(@"\"VISITOR_DATA\":\"([^\"]+)\"", html);
+        if (vis.length) {
+            os_unfair_lock_lock(&sg_clientLock);
+            if (!sg_visitorData.length) sg_visitorData = vis;
+            os_unfair_lock_unlock(&sg_clientLock);
+        }
+        NSString *playerPath = firstCapture(@"(/s/player/[A-Za-z0-9_-]+/[^\"']+?base\\.js)", html)
+            ?: firstCapture(@"(/s/player/[A-Za-z0-9_-]+/(?:player_ias[^\"']*|base)\\.js)", html);
         if (!playerPath.length) { done(nil); return; }
 
         os_unfair_lock_lock(&sg_clientLock);
@@ -518,6 +574,29 @@ static NSURL *decipherStreamURL(NSDictionary *format, NSDictionary *cipher, JSCo
     NSString *rawURL = [format[@"url"] isKindOfClass:NSString.class] ? format[@"url"] : nil;
     NSString *sigCipher = [format[@"signatureCipher"] isKindOfClass:NSString.class] ? format[@"signatureCipher"]
         : [format[@"cipher"] isKindOfClass:NSString.class] ? format[@"cipher"] : nil;
+
+    JSContext *solverCtx = [cipher[@"solverCtx"] isKindOfClass:JSContext.class] ? cipher[@"solverCtx"] : nil;
+    if (solverCtx) {
+        NSString *uVal = rawURL;
+        NSString *sVal = @"";
+        NSString *spVal = @"sig";
+        if (!uVal.length && sigCipher.length) {
+            NSURLComponents *qp = [NSURLComponents new];
+            qp.percentEncodedQuery = sigCipher;
+            for (NSURLQueryItem *item in qp.queryItems) {
+                if ([item.name isEqualToString:@"url"]) uVal = item.value;
+                else if ([item.name isEqualToString:@"s"]) sVal = item.value;
+                else if ([item.name isEqualToString:@"sp"] && item.value.length) spVal = item.value;
+            }
+        }
+        if (!uVal.length) return nil;
+        os_unfair_lock_lock(&sg_jsLock);
+        JSValue *fn = solverCtx[@"__sgSolveURL"];
+        JSValue *res = [fn callWithArguments:@[uVal, spVal ?: @"sig", sVal ?: @""]];
+        NSString *solved = [res isString] ? [res toString] : nil;
+        os_unfair_lock_unlock(&sg_jsLock);
+        return solved.length ? [NSURL URLWithString:solved] : nil;
+    }
 
     if (!rawURL.length && sigCipher.length) {
         NSURLComponents *qp = [NSURLComponents new];
@@ -593,7 +672,7 @@ static SGYouTubeResolvedVideo *buildResolvedFromInnerTube(NSString *videoID, NSD
     NSDictionary *streaming = [root[@"streamingData"] isKindOfClass:NSDictionary.class] ? root[@"streamingData"] : nil;
     if (!streaming) return nil;
 
-    JSContext *jsCtx = cipher ? [JSContext new] : nil;
+    JSContext *jsCtx = (cipher && !cipher[@"solverCtx"]) ? [JSContext new] : nil;
     if (jsCtx) [jsCtx evaluateScript:@"var window=this,document={},navigator={userAgent:''};"];
 
     NSMutableArray<NSDictionary *> *allFormats = [NSMutableArray array];
@@ -603,6 +682,7 @@ static SGYouTubeResolvedVideo *buildResolvedFromInnerTube(NSString *videoID, NSD
     NSMutableDictionary<NSNumber *, SGYouTubeStreamVariant *> *bestByHeight = [NSMutableDictionary dictionary];
     SGYouTubeStreamVariant *bestAudio = nil;
     SGYouTubeStreamVariant *lowAudio = nil;
+    double fmtLoudnessDB = NAN;
 
     for (NSDictionary *f in allFormats) {
         if (![f isKindOfClass:NSDictionary.class]) continue;
@@ -624,6 +704,9 @@ static SGYouTubeResolvedVideo *buildResolvedFromInnerTube(NSString *videoID, NSD
         int64_t idxE = [indexRange[@"end"] respondsToSelector:@selector(longLongValue)] ? [indexRange[@"end"] longLongValue] : 0;
 
         if ([mime.lowercaseString hasPrefix:@"audio/mp4"]) {
+            if (isnan(fmtLoudnessDB) && [f[@"loudnessDb"] respondsToSelector:@selector(doubleValue)]) {
+                fmtLoudnessDB = [f[@"loudnessDb"] doubleValue];
+            }
             SGYouTubeStreamVariant *v = [SGYouTubeStreamVariant new];
             v.itag = itag;
             v.bitrate = bitrate;
@@ -703,10 +786,10 @@ static SGYouTubeResolvedVideo *buildResolvedFromInnerTube(NSString *videoID, NSD
             double p = [pLdb doubleValue];
             res.loudnessDB = (p < 0.0) ? (p + 14.0) : p;
         } else {
-            res.loudnessDB = NAN;
+            res.loudnessDB = fmtLoudnessDB;
         }
     } else {
-        res.loudnessDB = NAN;
+        res.loudnessDB = fmtLoudnessDB;
     }
     res.hlsURL = hlsURL;
     res.videoVariants = sortedVideos;
@@ -814,15 +897,53 @@ static SGYouTubeResolvedVideo *buildResolvedFromCustomJSON(NSString *videoID, NS
     return res;
 }
 
+static void ensureVisitorData(void (^done)(NSString *visitor)) {
+    os_unfair_lock_lock(&sg_clientLock);
+    NSString *cached = sg_visitorData;
+    os_unfair_lock_unlock(&sg_clientLock);
+    if (cached.length) {
+        done(cached);
+        return;
+    }
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/sw.js_data"]];
+    [req setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+       forHTTPHeaderField:@"User-Agent"];
+    sendRequest(req, ^(NSData *data, NSHTTPURLResponse *resp, NSError *error) {
+        NSString *raw = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+        NSString *vis = firstCapture(@"\"(Cgt[A-Za-z0-9_%-]+)\"", raw);
+        if (vis.length) {
+            os_unfair_lock_lock(&sg_clientLock);
+            if (!sg_visitorData.length) sg_visitorData = vis;
+            os_unfair_lock_unlock(&sg_clientLock);
+        }
+        done(vis);
+    });
+}
+
 static void tryInnerTubeProfiles(NSString *videoID, NSUInteger index, void (^done)(SGYouTubeResolvedVideo *res, NSError *err)) {
     NSArray<NSDictionary *> *profiles = @[
         @{
-            @"label": @"InnerTube IOS",
-            @"idHeader": @"5",
-            @"ua": @"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            @"label": @"InnerTube VISIONOS",
+            @"idHeader": @"101",
+            @"ua": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
             @"client": @{
-                @"clientName": @"IOS",
-                @"clientVersion": @"20.10.4",
+                @"clientName": @"VISIONOS",
+                @"clientVersion": @"1.02",
+                @"deviceMake": @"Apple",
+                @"deviceModel": @"RealityDevice17,1",
+                @"osName": @"visionOS",
+                @"osVersion": @"26.5.23O471",
+                @"hl": @"en",
+                @"gl": @"US",
+            },
+        },
+        @{
+            @"label": @"InnerTube IOS_PRODUCER",
+            @"idHeader": @"92",
+            @"ua": @"com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            @"client": @{
+                @"clientName": @"IOS_PRODUCER",
+                @"clientVersion": @"0.147.945",
                 @"deviceMake": @"Apple",
                 @"deviceModel": @"iPhone16,2",
                 @"osName": @"iPhone",
@@ -832,33 +953,16 @@ static void tryInnerTubeProfiles(NSString *videoID, NSUInteger index, void (^don
             },
         },
         @{
-            @"label": @"InnerTube ANDROID_VR",
-            @"idHeader": @"28",
-            @"ua": @"com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            @"client": @{
-                @"clientName": @"ANDROID_VR",
-                @"clientVersion": @"1.62.27",
-                @"androidSdkVersion": @32,
-                @"deviceMake": @"Oculus",
-                @"deviceModel": @"Quest 3",
-                @"osName": @"Android",
-                @"osVersion": @"12L",
-                @"hl": @"en",
-                @"gl": @"US",
-            },
-        },
-        @{
-            @"label": @"InnerTube TV_EMBED+JS",
-            @"idHeader": @"85",
-            @"ua": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+            @"label": @"InnerTube TVHTML5+JS",
+            @"idHeader": @"7",
+            @"ua": @"Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
             @"needsCipher": @YES,
             @"client": @{
-                @"clientName": @"TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                @"clientVersion": @"2.0",
+                @"clientName": @"TVHTML5",
+                @"clientVersion": @"7.20260707.07.00",
                 @"hl": @"en",
                 @"gl": @"US",
             },
-            @"thirdParty": @{@"embedUrl": @"https://www.youtube.com/"},
         },
     ];
 
@@ -868,56 +972,79 @@ static void tryInnerTubeProfiles(NSString *videoID, NSUInteger index, void (^don
     }
 
     NSDictionary *profile = profiles[index];
-    NSMutableDictionary *context = [NSMutableDictionary dictionary];
-    os_unfair_lock_lock(&sg_clientLock);
-    NSString *visitor = sg_visitorData;
-    os_unfair_lock_unlock(&sg_clientLock);
-    NSMutableDictionary *clientDict = [profile[@"client"] mutableCopy];
-    if (visitor.length) clientDict[@"visitorData"] = visitor;
-    context[@"client"] = clientDict;
-    if (profile[@"thirdParty"]) context[@"thirdParty"] = profile[@"thirdParty"];
+    BOOL needsCipher = [profile[@"needsCipher"] boolValue];
 
-    NSDictionary *body = @{
-        @"context": context,
-        @"videoId": videoID,
-        @"contentCheckOk": @YES,
-        @"racyCheckOk": @YES,
+    void (^dispatchProfile)(NSString *visitor, NSDictionary *cipher) = ^(NSString *visitor, NSDictionary *cipher) {
+        NSMutableDictionary *context = [NSMutableDictionary dictionary];
+        NSMutableDictionary *clientDict = [profile[@"client"] mutableCopy];
+        if (visitor.length) clientDict[@"visitorData"] = visitor;
+        context[@"client"] = clientDict;
+        if (profile[@"thirdParty"]) context[@"thirdParty"] = profile[@"thirdParty"];
+
+        NSMutableDictionary *body = [@{
+            @"context": context,
+            @"videoId": videoID,
+            @"contentCheckOk": @YES,
+            @"racyCheckOk": @YES,
+        } mutableCopy];
+        NSInteger sts = [cipher[@"sts"] integerValue];
+        if (sts > 0) {
+            body[@"playbackContext"] = @{
+                @"contentPlaybackContext": @{
+                    @"signatureTimestamp": @(sts),
+                    @"html5Preference": @"HTML5_PREF_WANTS",
+                }
+            };
+        }
+        NSMutableDictionary *headers = [@{
+            @"User-Agent": profile[@"ua"],
+            @"X-YouTube-Client-Name": profile[@"idHeader"],
+            @"X-YouTube-Client-Version": clientDict[@"clientVersion"],
+        } mutableCopy];
+        if (visitor.length) headers[@"X-Goog-Visitor-Id"] = visitor;
+
+        postJSON(@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false", headers, body, ^(id json, NSHTTPURLResponse *resp, NSError *error) {
+            if (![json isKindOfClass:NSDictionary.class] || error) {
+                SGYouTubeLog(@"%@ failed for %@: HTTP %ld %@", profile[@"label"], videoID, (long)resp.statusCode, error.localizedDescription ?: @"");
+                tryInnerTubeProfiles(videoID, index + 1, done);
+                return;
+            }
+            NSString *status = [json valueForKeyPath:@"playabilityStatus.status"];
+            if (![status isEqualToString:@"OK"]) {
+                NSString *reason = [json valueForKeyPath:@"playabilityStatus.reason"] ?: status;
+                SGYouTubeLog(@"%@ status=%@ (%@) for %@", profile[@"label"], status, reason, videoID);
+                tryInnerTubeProfiles(videoID, index + 1, done);
+                return;
+            }
+            SGYouTubeResolvedVideo *res = buildResolvedFromInnerTube(videoID, json, profile[@"ua"], profile[@"label"], cipher);
+            if (res) done(res, nil);
+            else {
+                SGYouTubeLog(@"%@ returned no usable iOS streams for %@", profile[@"label"], videoID);
+                tryInnerTubeProfiles(videoID, index + 1, done);
+            }
+        });
     };
-    NSMutableDictionary *headers = [@{
-        @"User-Agent": profile[@"ua"],
-        @"X-YouTube-Client-Name": profile[@"idHeader"],
-        @"X-YouTube-Client-Version": clientDict[@"clientVersion"],
-    } mutableCopy];
-    if (visitor.length) headers[@"X-Goog-Visitor-Id"] = visitor;
 
-    postJSON(@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false", headers, body, ^(id json, NSHTTPURLResponse *resp, NSError *error) {
-        if (![json isKindOfClass:NSDictionary.class] || error) {
-            SGYouTubeLog(@"%@ failed for %@: HTTP %ld %@", profile[@"label"], videoID, (long)resp.statusCode, error.localizedDescription ?: @"");
-            tryInnerTubeProfiles(videoID, index + 1, done);
-            return;
-        }
-        NSString *status = [json valueForKeyPath:@"playabilityStatus.status"];
-        if (![status isEqualToString:@"OK"]) {
-            NSString *reason = [json valueForKeyPath:@"playabilityStatus.reason"] ?: status;
-            SGYouTubeLog(@"%@ status=%@ (%@) for %@", profile[@"label"], status, reason, videoID);
-            tryInnerTubeProfiles(videoID, index + 1, done);
-            return;
-        }
-        if ([profile[@"needsCipher"] boolValue]) {
+    ensureVisitorData(^(NSString *visitor) {
+        if (needsCipher) {
             fetchCipherForVideo(videoID, ^(NSDictionary *cipher) {
-                SGYouTubeResolvedVideo *res = buildResolvedFromInnerTube(videoID, json, profile[@"ua"], profile[@"label"], cipher);
-                if (res) done(res, nil);
-                else tryInnerTubeProfiles(videoID, index + 1, done);
+                os_unfair_lock_lock(&sg_clientLock);
+                NSString *v = sg_visitorData ?: visitor;
+                os_unfair_lock_unlock(&sg_clientLock);
+                dispatchProfile(v, cipher);
             });
-            return;
-        }
-        SGYouTubeResolvedVideo *res = buildResolvedFromInnerTube(videoID, json, profile[@"ua"], profile[@"label"], nil);
-        if (res) done(res, nil);
-        else {
-            SGYouTubeLog(@"%@ returned no usable iOS streams for %@", profile[@"label"], videoID);
-            tryInnerTubeProfiles(videoID, index + 1, done);
+        } else {
+            dispatchProfile(visitor, nil);
         }
     });
+}
+
+void SGYouTubeInvalidateCacheForVideo(NSString *videoID) {
+    if (!videoID.length) return;
+    initClientOnce();
+    os_unfair_lock_lock(&sg_clientLock);
+    [sg_resolvedCache removeObjectForKey:videoID];
+    os_unfair_lock_unlock(&sg_clientLock);
 }
 
 void SGYouTubeResolve(NSString *videoID,

@@ -427,6 +427,7 @@ static void updateMVOverlay(BOOL animated) {
     CGSize pillSz = sg_togglePill.bounds.size;
     if (wantPill || sg_pillShown) {
         if (sg_togglePill.superview != host) [host addSubview:sg_togglePill];
+        SGRGlassCapsuleInside(sg_togglePill, kToggleGlassKey, pillSz, NO);
         CGPoint targetPC = CGPointMake(CGRectGetMaxX(pillSquare) - pillSz.width * 0.5 - 12.0,
                                        CGRectGetMaxY(pillSquare) - pillSz.height * 0.5 - 12.0);
         if (fabs(sg_togglePill.center.x - targetPC.x) > 0.5 || fabs(sg_togglePill.center.y - targetPC.y) > 0.5) {
