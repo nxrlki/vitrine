@@ -151,3 +151,11 @@ typedef void (*SGAudioOutputReader)(const float *samples, uint32_t count, double
 // One reader at a time; NULL takes it off. Any thread. A reader taken off can still be in a call that began
 // before, so what it touches has to outlive it.
 void SGAudioSetOutputReader(SGAudioOutputReader reader);
+// Secondary non-exclusive mono output reader (used by YouTube MV intro-offset correlation without displacing the Visualizer).
+void SGAudioSetSecondaryReader(SGAudioOutputReader reader);
+
+// Auxiliary DSP engine for external audio streams (YouTube Video Audio / Phase 2 Hybrid Transport),
+// isolated from Spotify's RemoteIO render thread so the two never race on SGDSPEngine's ring buffer.
+void SGDSPPrepareExternal(double sampleRate);
+void SGDSPSetExternalActive(BOOL active);
+void SGDSPProcessExternal(float *left, float *right, uint32_t frames, double sampleRate);

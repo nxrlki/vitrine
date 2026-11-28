@@ -1,7 +1,10 @@
 ---
 name: review-animations
-description: Reviews animation and motion code against a high craft bar derived from Emil Kowalski's design engineering philosophy. Default to flagging; approval is earned.
-disable-model-invocation: true
+description: >-
+  Reviews animation, transition, spring, and gesture-motion code (CSS/JS or UIKit/Objective-C)
+  against a high craft bar derived from Emil Kowalski's design engineering philosophy. Default to
+  flagging; approval is earned. Use when the user asks to review, audit, or critique animations,
+  transitions, springs, or motion code in a file, component, or diff.
 ---
 
 # Reviewing Animations

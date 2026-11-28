@@ -13,6 +13,7 @@ reads. `.claude/skills/` links each one back here, so Claude Code and the agents
     review-animations/     a strict review of motion code, `/review-animations`; STANDARDS.md holds the values
     animation-vocabulary/  the name of a motion effect you can describe but not name
     phone-check/           install a build on the phone, drive it, take screenshots, read the tree and log
+    issue-repro/           turn a GitHub issue and its screenshots or video into a measured device repro
     clean-room-describer/  learn what upstream changed or what its users report, as behavior only
     spotify-version-check/ check the tweak against a new Spotify version, and read a Spotify method from the binary
 
@@ -23,7 +24,7 @@ is `UIAccessibilityIsReduceMotionEnabled()`.
 
 ## Where they come from
 
-`phone-check` and `clean-room-describer` are Vitrine's own. The rest are
+`phone-check`, `issue-repro` and `clean-room-describer` are Vitrine's own. The rest are
 copied unchanged unless noted. To update one, copy the upstream directory over it and redo the note.
 
 | Skill | Upstream | Commit | License |
@@ -41,5 +42,9 @@ It also links that file from `SKILL.md` and `references/api-reference.md`, and c
 `apple-hig` is named `apple-design` upstream; its `name:` was changed so it does not collide with
 Emil Kowalski's `apple-design`. `node .agents/skills/apple-hig/scripts/pull-hig.mjs` pulls the
 guideline pages again from developer.apple.com.
+
+`review-animations` drops `disable-model-invocation: true` and adds trigger guidance to `description`
+so agents can invoke it automatically; `liquid-glass` and `apple-design` mention UIKit/iOS in
+`description` alongside their upstream SwiftUI/web text.
 
 These files are not part of the mod and not covered by the GPL-3.0 license of this repository.

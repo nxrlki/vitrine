@@ -18,6 +18,7 @@
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/LyricsSources/LyricsSources.h"
 #import "Settings/SGPageStyle.h"
+#import "Redesigned/YouTube/SGRYouTubeMV.h"
 #import "Player.h"
 
 static __weak UIView *sg_moreButton;   // the ⋯ the panels come from
@@ -232,6 +233,7 @@ static NSArray<UIMenuElement *> *playerItems(void) {
     }
     UIAction *lyrics = lyricsSourceItem();
     if (lyrics) [items addObject:lyrics];
+    [items addObjectsFromArray:SGRYouTubePlayerMenuItems(sg_moreButton)];
     return items;
 }
 

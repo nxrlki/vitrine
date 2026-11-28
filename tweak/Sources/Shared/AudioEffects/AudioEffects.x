@@ -176,15 +176,21 @@ static void processBuffer(SGDSPEngine *engine, AudioUnitRenderActionFlags *flags
 
 #pragma mark - the output's sound, read (AudioEffects.h)
 
-static _Atomic(SGAudioOutputReader) sg_reader;
-static float sg_mono[kScratchFrames];
+static _Atomic(SGAudioOutputReader) sg_reader, sg_secondaryReader;
+static _Atomic(SGDSPEngine *) sg_extEngine;
+static atomic_bool sg_extRunning, sg_extActive;
+static float sg_mono[kScratchFrames], sg_extMono[kScratchFrames];
 
 void SGAudioSetOutputReader(SGAudioOutputReader reader) {
     atomic_store_explicit(&sg_reader, reader, memory_order_release);
 }
 
-// The buffer, as the effects left it, mixed to mono for the reader: its first two channels, or its one.
-static void readOut(SGAudioOutputReader reader, AudioUnitRenderActionFlags flags, UInt32 frames, const AudioBufferList *data) {
+void SGAudioSetSecondaryReader(SGAudioOutputReader reader) {
+    atomic_store_explicit(&sg_secondaryReader, reader, memory_order_release);
+}
+
+// The buffer, as the effects left it, mixed to mono for the readers: its first two channels, or its one.
+static void readOut(SGAudioOutputReader reader, SGAudioOutputReader secondary, AudioUnitRenderActionFlags flags, UInt32 frames, const AudioBufferList *data) {
     uint64_t layout = atomic_load_explicit(&sg_layout, memory_order_relaxed);
     UInt32 formatFlags = (UInt32)layout, channels = (UInt32)(layout >> 32) & 0xffff, bytes = (UInt32)(layout >> 48);
     BOOL isFloat = (formatFlags & kAudioFormatFlagIsFloat) != 0, split = (formatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
@@ -200,7 +206,8 @@ static void readOut(SGAudioOutputReader reader, AudioUnitRenderActionFlags flags
             UInt32 at = (done + i) * stride;
             sg_mono[i] = silent ? 0 : 0.5f * (readSample(first, at, bytes, isFloat, fraction) + readSample(second, at + secondOffset, bytes, isFloat, fraction));
         }
-        reader(sg_mono, count, rate);
+        if (reader) reader(sg_mono, count, rate);
+        if (secondary) secondary(sg_mono, count, rate);
         done += count;
     }
 }
@@ -215,8 +222,11 @@ static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const 
         // A new rate is being set up on the queue: until then the sound passes as it is.
         if (engine && SGDSPEngineSampleRate(engine) == loadDouble(&sg_rateBits)) processBuffer(engine, flags, frames, data);
     }
-    SGAudioOutputReader reader = atomic_load_explicit(&sg_reader, memory_order_acquire);
-    if (reader) readOut(reader, *flags, frames, data);
+    SGAudioOutputReader reader = atomic_load_explicit(&sg_extActive, memory_order_relaxed)
+        ? NULL
+        : atomic_load_explicit(&sg_reader, memory_order_acquire);
+    SGAudioOutputReader secondary = atomic_load_explicit(&sg_secondaryReader, memory_order_acquire);
+    if (reader || secondary) readOut(reader, secondary, *flags, frames, data);
     return noErr;
 }
 
@@ -510,10 +520,17 @@ static void setTending(BOOL on) {
 // The switch and the output's format: the engine made or moved to the output's rate, everything set when
 // it was, and the notify let in or kept out. Answers whether every effect was set.
 static BOOL applyMaster(void) {
-    if (!SGDSPSwitch(SGKeyDSP)) {
+    BOOL on = SGDSPSwitch(SGKeyDSP);
+    atomic_store_explicit(&sg_extRunning, on, memory_order_release);
+    SGDSPEngine *ext = atomic_load(&sg_extEngine);
+    if (!on) {
         setTending(NO);
         if (atomic_exchange(&sg_running, false)) SGLog(@"dsp: off, Spotify's sound passes as it is");
         return NO;
+    }
+    if (ext) {
+        applyAll(ext);
+        SGDSPEngineRestart(ext);
     }
     double rate = loadDouble(&sg_rateBits);
     if (atomic_load(&sg_outputState) != SGOutputPCM || rate <= 0) {
@@ -566,10 +583,64 @@ static void drain(void) {
     os_unfair_lock_unlock(&sg_pendingLock);
     if ([effects containsObject:SGKeyDSP] && applyMaster()) return;
     SGDSPEngine *engine = atomic_load(&sg_engine);
+    SGDSPEngine *ext = atomic_load(&sg_extEngine);
     // Without an engine nothing is set: it is set up with every effect when it is made.
-    if (!engine) return;
+    if (!engine && !ext) return;
     for (NSString *effect in effects) {
-        if (![effect isEqualToString:SGKeyDSP]) applyEffect(engine, effect);
+        if ([effect isEqualToString:SGKeyDSP]) continue;
+        if (engine) applyEffect(engine, effect);
+        if (ext) applyEffect(ext, effect);
+    }
+}
+
+void SGDSPPrepareExternal(double sampleRate) {
+    if (sampleRate < 8000 || sampleRate > 384000) return;
+    dispatch_async(applyQueue(), ^{
+        SGDSPEngine *ext = atomic_load(&sg_extEngine);
+        if (!ext) {
+            ext = SGDSPEngineCreate(sampleRate);
+            if (!ext) {
+                SGLog(@"dsp: external engine could not be made at %.0f Hz", sampleRate);
+                return;
+            }
+            SGLog(@"dsp: external engine made at %.0f Hz", sampleRate);
+            atomic_store_explicit(&sg_extEngine, ext, memory_order_release);
+        } else if (SGDSPEngineSampleRate(ext) != sampleRate) {
+            SGDSPEngineSetSampleRate(ext, sampleRate);
+            SGLog(@"dsp: external engine follows rate to %.0f Hz", sampleRate);
+        }
+        applyAll(ext);
+        SGDSPEngineRestart(ext);
+        atomic_store_explicit(&sg_extRunning, SGDSPSwitch(SGKeyDSP), memory_order_release);
+    });
+}
+
+void SGDSPSetExternalActive(BOOL active) {
+    atomic_store_explicit(&sg_extActive, active ? true : false, memory_order_release);
+    if (active) {
+        SGDSPEngine *ext = atomic_load_explicit(&sg_extEngine, memory_order_acquire);
+        if (ext) SGDSPEngineRestart(ext);
+    }
+}
+
+void SGDSPProcessExternal(float *left, float *right, uint32_t frames, double sampleRate) {
+    if (!left || !right || !frames) return;
+    if (atomic_load_explicit(&sg_extRunning, memory_order_acquire)) {
+        SGDSPEngine *ext = atomic_load_explicit(&sg_extEngine, memory_order_acquire);
+        if (ext && SGDSPEngineSampleRate(ext) == sampleRate) {
+            SGDSPEngineProcess(ext, left, right, frames);
+        }
+    }
+    SGAudioOutputReader reader = atomic_load_explicit(&sg_reader, memory_order_acquire);
+    if (reader) {
+        for (uint32_t done = 0; done < frames;) {
+            uint32_t count = MIN(frames - done, (uint32_t)kScratchFrames);
+            for (uint32_t i = 0; i < count; i++) {
+                sg_extMono[i] = 0.5f * (left[done + i] + right[done + i]);
+            }
+            reader(sg_extMono, count, sampleRate);
+            done += count;
+        }
     }
 }
 

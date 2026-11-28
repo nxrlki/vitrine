@@ -3,7 +3,8 @@ name: issue-repro
 description: >
   Turn a GitHub issue into a reproduction on the Simulator or phone: read the issue, pull its screenshots and
   video, cut the video into frames, then drive the device and measure the view before and after the action.
-  Use when a bug report has a screen recording or screenshots, or when a complaint needs evidence before a fix.
+  Use when asked to reproduce or investigate a GitHub issue or bug report, especially one with a screen
+  recording or screenshots, or when a complaint needs device evidence before a fix.
 ---
 
 # Reproducing an issue

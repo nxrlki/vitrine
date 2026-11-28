@@ -1,0 +1,148 @@
+// YouTube Music Video overlay & extractor core (Shared/YouTube):
+// - Dual-tier YouTube search & stream resolution (InnerTube + JavaScriptCore decipher + optional Custom Extractor URL)
+// - Spotify track -> YouTube MV matching & disk cache
+// - Synced MV playback controller (muted video over Spotify audio with vDSP onset-envelope intro offset,
+//   or normalized Video Audio via MTAudioProcessingTap -> loudnessDb -> auxiliary SGDSPEngine)
+// - Mod Settings & in-app YouTube log viewer
+#import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
+
+#define SGKeyYouTubeEnabled         @"spotifyglass.youtube.enabled"
+#define SGKeyYouTubeAutoMatch       @"spotifyglass.youtube.autoMatch"
+#define SGKeyYouTubeWiFiQuality     @"spotifyglass.youtube.quality.wifi"
+#define SGKeyYouTubeCellularQuality @"spotifyglass.youtube.quality.cellular"
+#define SGKeyYouTubeAudioMode       @"spotifyglass.youtube.mvAudio"
+#define SGKeyYouTubeExtractorURL    @"spotifyglass.youtube.extractorURL"
+
+typedef NS_ENUM(NSInteger, SGYouTubeQualityTier) {
+    SGYouTubeQuality480p = 0,
+    SGYouTubeQuality720p = 1,
+    SGYouTubeQuality1080p = 2,
+    SGYouTubeQualityMax = 3,
+};
+
+typedef NS_ENUM(NSInteger, SGYouTubeMVAudioMode) {
+    SGYouTubeMVAudioTrack = 0, // Keep Spotify's audio stream; play muted YouTube video in sync
+    SGYouTubeMVAudioVideo = 1, // Pause Spotify; play YouTube audio through loudnessDb pre-gain + SGDSPEngine
+};
+
+@interface SGYouTubeCandidate : NSObject
+@property (nonatomic, copy) NSString *videoID;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *channelName;
+@property (nonatomic, copy) NSString *channelID;
+@property (nonatomic, strong) NSURL *thumbnailURL;
+@property (nonatomic) double durationSeconds;
+@property (nonatomic) BOOL officialChannel;
+@property (nonatomic) NSInteger matchScore;
+@end
+
+@interface SGYouTubeStreamVariant : NSObject
+@property (nonatomic) NSInteger itag;
+@property (nonatomic) NSInteger height;
+@property (nonatomic) NSInteger fps;
+@property (nonatomic) NSInteger bitrate;
+@property (nonatomic, copy) NSString *mimeType;
+@property (nonatomic, copy) NSString *codecs;
+@property (nonatomic, strong) NSURL *url;
+@property (nonatomic) BOOL audioOnly;
+@property (nonatomic) BOOL muxed;
+@property (nonatomic) int64_t contentLength;
+@end
+
+@interface SGYouTubeResolvedVideo : NSObject
+@property (nonatomic, copy) NSString *videoID;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *channelName;
+@property (nonatomic, copy) NSString *channelID;
+@property (nonatomic, strong) NSURL *thumbnailURL;
+@property (nonatomic) double durationSeconds;
+@property (nonatomic) double loudnessDB; // NAN if extractor did not supply loudnessDb
+@property (nonatomic, strong) NSURL *hlsURL;
+@property (nonatomic, copy) NSArray<SGYouTubeStreamVariant *> *videoVariants;
+@property (nonatomic, strong) SGYouTubeStreamVariant *audioStream;
+@property (nonatomic, strong) SGYouTubeStreamVariant *lowAudioStream;
+@property (nonatomic, copy) NSString *userAgent;
+@property (nonatomic, copy) NSString *extractorSource;
+@property (nonatomic) CFAbsoluteTime resolvedAt;
+@end
+
+@interface SGYouTubeMatch : NSObject
+@property (nonatomic, copy) NSString *spotifyTrackURI;
+@property (nonatomic, copy) NSString *videoID;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *channelName;
+@property (nonatomic, strong) NSURL *thumbnailURL;
+@property (nonatomic) double durationSeconds;
+@property (nonatomic) NSInteger score;
+@property (nonatomic) double introOffset;
+@property (nonatomic) BOOL manual;
+@end
+
+#pragma mark - In-app diagnostics logging
+
+void SGYouTubeLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+NSString *SGYouTubeFormattedLogs(void);
+void SGYouTubeClearLogs(void);
+
+#pragma mark - Client & Extractor
+
+NSInteger SGYouTubePreferredMaxHeight(void);
+void SGYouTubeSearch(NSString *query, NSUInteger limit,
+                     void (^completion)(NSArray<SGYouTubeCandidate *> *results, NSError *error));
+void SGYouTubeResolve(NSString *videoID,
+                      void (^completion)(SGYouTubeResolvedVideo *resolved, NSError *error));
+
+#pragma mark - Track <-> MV Matching
+
+NSString *SGYouTubeCleanQueryTitle(NSString *rawTitle);
+SGYouTubeMatch *SGYouTubeCachedMatch(NSString *trackURI);
+void SGYouTubeMatchTrack(NSString *trackURI, NSString *title, NSString *artist, double durationSeconds,
+                         void (^completion)(SGYouTubeMatch *match));
+void SGYouTubeSaveManualMatch(NSString *trackURI, SGYouTubeCandidate *candidate);
+void SGYouTubeSaveOffset(NSString *trackURI, NSString *videoID, double offsetSeconds);
+void SGYouTubeClearCache(void);
+
+#pragma mark - Synced Playback Coordinator (Concept A)
+
+extern NSNotificationName const SGMVStateDidChangeNotification;
+extern NSNotificationName const SGMVMatchDidUpdateNotification;
+
+@interface SGMVSyncController : NSObject
++ (instancetype)shared;
+
+@property (nonatomic, strong, readonly) AVPlayer *videoPlayer;
+@property (nonatomic, strong, readonly) SGYouTubeResolvedVideo *resolved;
+@property (nonatomic, strong, readonly) SGYouTubeMatch *activeMatch;
+@property (nonatomic, strong, readonly) SGYouTubeMatch *currentTrackMatch;
+@property (nonatomic, copy, readonly) NSString *currentTrackURI;
+@property (nonatomic, readonly) BOOL active;
+@property (nonatomic, readonly) BOOL loading;
+@property (nonatomic, copy, readonly) NSString *lastError;
+@property (nonatomic, readonly) NSInteger activeHeight;
+@property (nonatomic, copy, readonly) NSArray<NSNumber *> *availableHeights;
+@property (nonatomic, readonly) SGYouTubeMVAudioMode audioMode;
+@property (nonatomic, readonly) double introOffset;
+@property (nonatomic, readonly) double manualNudge;
+@property (nonatomic, readonly) BOOL offsetSynced;
+@property (nonatomic, readonly) double videoAspectRatio;
+@property (nonatomic) BOOL surfaceVisible;
+
+- (void)startForCurrentTrackWithMatch:(SGYouTubeMatch *)match;
+- (void)stopRestoringSpotify:(BOOL)restoreSpotify;
+- (void)selectHeight:(NSInteger)height;
+- (void)setAudioMode:(SGYouTubeMVAudioMode)mode;
+- (void)adjustManualNudge:(double)delta;
+- (void)resetManualNudge;
+- (double)currentPlaybackTimeSeconds;
+- (double)currentDurationSeconds;
+- (BOOL)isPaused;
+- (void)togglePlayPause;
+- (void)seekToSeconds:(double)seconds;
+- (NSString *)syncStatusText;
+@end
+
+#pragma mark - Mod Settings
+
+NSString *SGYouTubeSummary(void);
+UIViewController *SGYouTubeSettingsPage(void);

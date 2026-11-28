@@ -615,12 +615,17 @@ UIView *SGRPlayerMotionPreview(void (^arrived)(void)) {
 }
 
 static SGMotionFollower *sg_follower;
+static BOOL sg_mvShowing;
 
 // Spotify's units that are showing its music video, held weakly: one that goes without saying so lets go.
 static NSHashTable *sg_videos;
 
 static BOOL videoShowing(void) {
-    return sg_videos.allObjects.count > 0;
+    return sg_mvShowing || sg_videos.allObjects.count > 0;
+}
+
+BOOL SGRPlayerMVShowing(void) {
+    return sg_mvShowing;
 }
 
 // Reduce Motion asks for no looping clip, and Low Power Mode for no video decoding behind the player.
@@ -681,6 +686,18 @@ static void show(NSString *track, NSURL *file) {
 
 void SGRPlayerMotionLyricsChanged(void) {
     [sg_motion setBlurred:SGRPlayerLyricsOpen() animated:sg_motion.window != nil];
+}
+
+void SGRPlayerMotionSetMVShowing(BOOL showing) {
+    if (sg_mvShowing == showing) return;
+    sg_mvShowing = showing;
+    holdField();
+    if (showing) {
+        sg_begun++;
+        if (sg_motion) clear(YES);
+    } else if (sg_follower) {
+        [sg_follower restart];
+    }
 }
 
 static void videoSurface(id unit, BOOL attached) {

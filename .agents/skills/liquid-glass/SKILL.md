@@ -1,6 +1,13 @@
 ---
 name: liquid-glass
-description: Build and migrate iOS, macOS, iPadOS, watchOS, tvOS, and visionOS apps with Apple's Liquid Glass design system (iOS 26+, macOS 26 Tahoe+). Use when creating new SwiftUI apps targeting Apple's 2025+ platforms, migrating existing apps to Liquid Glass, applying .glassEffect(), .backgroundExtensionEffect(), .buttonStyle(.glass), GlassEffectContainer, glass toolbars, glass tab bars, glass sheets, or any Liquid Glass UI work. Also use when the user asks about modern Apple design, navigation patterns with glass, or SwiftUI best practices for the latest OS versions.
+description: >-
+  Build and migrate iOS, macOS, iPadOS, watchOS, tvOS, and visionOS apps with Apple's Liquid Glass
+  design system (iOS 26+, macOS 26 Tahoe+) in SwiftUI or UIKit/Objective-C. Use when creating or
+  migrating apps to Liquid Glass, applying SwiftUI modifiers (.glassEffect(),
+  .backgroundExtensionEffect(), .buttonStyle(.glass), GlassEffectContainer) or UIKit APIs
+  (UIGlassEffect, UIGlassContainerEffect, UICornerConfiguration, UIScrollEdgeEffect,
+  UIBackgroundExtensionView), building glass toolbars, tab bars, buttons, or sheets, or answering
+  questions about Liquid Glass APIs and pitfalls.
 ---
 
 # Liquid Glass Design System for Apple Platforms

@@ -1,9 +1,10 @@
 ---
 name: phone-check
 description: >
-  Install a Vitrine build on the paired iPhone and check it there: relaunch, drive it with the phone driver,
-  take screenshots, read the view tree and stream the log. Use whenever a change has to be seen or measured
-  on the phone, or the user reports something on the phone that needs evidence.
+  Install a Vitrine build on the paired iPhone or iOS Simulator and check it there: relaunch, drive it with
+  the phone driver, take screenshots, read the view tree, stream the log, or symbolicate crash reports. Use
+  whenever a change has to be seen or measured on the phone or Simulator, when investigating a device crash,
+  or when the user reports something on device that needs evidence.
 ---
 
 # Checking a build on the phone
