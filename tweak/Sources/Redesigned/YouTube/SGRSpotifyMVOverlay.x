@@ -532,7 +532,19 @@ void SGRYouTubePlayerLyricsChanged(void) {
     updateMVOverlay(NO);
 }
 
-- (void)viewWillDisappear:(BOOL)animated {
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    sg_npvHost = ((UIViewController *)self).view;
+    updateMVOverlay(NO);
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    sg_npvHost = ((UIViewController *)self).view;
+    updateMVOverlay(NO);
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
     %orig;
     SGMVSyncController *sync = [SGMVSyncController shared];
     sync.surfaceVisible = NO;

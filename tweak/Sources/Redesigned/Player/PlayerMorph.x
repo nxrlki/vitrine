@@ -26,6 +26,7 @@
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Redesigned/NowPlayingBar/NowPlayingBar.h"
+#import "Shared/Player/PlayerEvents.h"
 #import "Player.h"
 
 @interface SPTBarOverlayPresentationTransition : NSObject
@@ -300,23 +301,72 @@ static CGFloat screenRadius(void) {
     [CATransaction commit];
 }
 
-// Applying and removing overlay.layer.mask on a mounted hierarchy on iOS 26/27 detaches UIGlassEffect
-// backdrop lenses inside UIVisualEffectView descendants; when an interactive close cancels and the
-// player stays in window, re-seating .effect restores every glass blob immediately.
-static void refreshGlassEffectsInView(UIView *root) {
-    if (!root || root.hidden || root.alpha < 0.01) return;
-    if ([root isKindOfClass:UIVisualEffectView.class]) {
-        UIVisualEffectView *vev = (UIVisualEffectView *)root;
-        UIVisualEffect *eff = vev.effect;
-        if (eff) {
-            vev.effect = nil;
-            vev.effect = eff;
+static __weak UIView *sg_activePlayerOverlay;
+static void healPlayerGlassHierarchy(UIView *playerRoot);
+
+// Collect every UIVisualEffectView in the hierarchy, including hidden/alpha-0 containers (lyrics/MV controls).
+static void collectVisualEffectViews(UIView *view, NSMutableArray<UIVisualEffectView *> *out) {
+    if (!view) return;
+    if ([view isKindOfClass:UIVisualEffectView.class]) {
+        UIVisualEffectView *vev = (UIVisualEffectView *)view;
+        if (vev.effect) [out addObject:vev];
+    }
+    for (UIView *sub in view.subviews) {
+        collectVisualEffectViews(sub, out);
+    }
+}
+
+// Restores Liquid Glass backdrops after a player transition cancels by clearing any stray ancestor
+// layer masks/transforms/rasterization and forcing a genuine didMoveToWindow rebuild with a fresh effect.
+static void healPlayerGlassHierarchy(UIView *playerRoot) {
+    if (!playerRoot || !playerRoot.window) return;
+
+    for (UIView *v = playerRoot; v && ![v isKindOfClass:UIWindow.class]; v = v.superview) {
+        CALayer *layer = v.layer;
+        if (layer.mask) layer.mask = nil;
+        if (!CATransform3DIsIdentity(layer.sublayerTransform)) layer.sublayerTransform = CATransform3DIdentity;
+        if (!CATransform3DIsIdentity(layer.transform)) layer.transform = CATransform3DIdentity;
+        if (layer.shouldRasterize) layer.shouldRasterize = NO;
+        if (v.alpha > 0.85 && v.alpha < 1.0) v.alpha = 1.0;
+        if (layer.opacity > 0.85f && layer.opacity < 1.0f) layer.opacity = 1.0f;
+        if (layer.speed != 1.0f || layer.timeOffset != 0 || layer.beginTime != 0) {
+            layer.speed = 1.0f;
+            layer.timeOffset = 0;
+            layer.beginTime = 0;
         }
-        return;
+        @try {
+            [layer setValue:@YES forKey:@"allowsGroupBlending"];
+        } @catch (__unused NSException *e) {}
     }
-    for (UIView *sub in root.subviews) {
-        refreshGlassEffectsInView(sub);
-    }
+
+    NSMutableArray<UIVisualEffectView *> *views = [NSMutableArray array];
+    collectVisualEffectViews(playerRoot, views);
+    if (!views.count) return;
+
+    [UIView performWithoutAnimation:^{
+        for (UIVisualEffectView *vev in views) {
+            UIVisualEffect *cur = vev.effect;
+            if (!cur) continue;
+            UIVisualEffect *fresh = [NSStringFromClass(cur.class) containsString:@"Glass"]
+                ? SGGlassEffect()
+                : [cur copy];
+            if (!fresh) fresh = cur;
+            UIView *sup = vev.superview;
+            if (vev.translatesAutoresizingMaskIntoConstraints && sup) {
+                NSUInteger idx = [sup.subviews indexOfObject:vev];
+                vev.effect = nil;
+                [vev removeFromSuperview];
+                vev.effect = fresh;
+                if (idx <= sup.subviews.count) [sup insertSubview:vev atIndex:idx];
+                else [sup addSubview:vev];
+            } else {
+                vev.effect = nil;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    vev.effect = fresh;
+                });
+            }
+        }
+    }];
 }
 
 - (void)tearDown {
@@ -341,9 +391,11 @@ static void refreshGlassEffectsInView(UIView *root) {
     [_cover removeFromSuperview];
     [CATransaction commit];
     if (overlay && overlay.window) {
-        [UIView performWithoutAnimation:^{
-            refreshGlassEffectsInView(overlay);
-        }];
+        healPlayerGlassHierarchy(overlay);
+        __weak UIView *weakOverlay = overlay;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            healPlayerGlassHierarchy(weakOverlay);
+        });
     }
     if (_coverHidden) SGRPlayerSetCoverHidden(NO);
     _coverHidden = NO;
@@ -444,16 +496,17 @@ static void runAtSpeed(CALayer *layer, float speed) {
     }
     self.wasInteractive = interactive;
     BOOL moved = fabs(y - self.lastY) > 0.5;
-    BOOL moving = overlay.layer.animationKeys.count > 0 || moved || interactive;
+    BOOL transitional = interactive || SGPlayerTransitionEnds() > 0;
+    BOOL moving = overlay.layer.animationKeys.count > 0 || moved || transitional;
     self.lastY = y;
     self.still = moving ? 0 : self.still + 1;
-    // Let go once still, or kGiveUp after it last moved whatever the layer holds: a mask and a transform left on the player
+    // Let go once still, or after it last moved whatever the layer holds: a mask and a transform left on the player
     // would keep its glass buttons from drawing. Counted from the last move and over ticks only, so a stall of the main
     // thread before the slide (a cold open's first layout) does not use it up.
     CFTimeInterval now = CACurrentMediaTime();
     if (interactive || moved || !self.settledSince || now - self.lastTick > kGiveUp / 4) self.settledSince = now;
     self.lastTick = now;
-    if (self.still >= 3 || now - self.settledSince > kGiveUp) [self finish];
+    if (self.still >= 3 || (!interactive && now - self.settledSince > (transitional ? 3.0 : kGiveUp))) [self finish];
 }
 static char kFollowerKey;
 static char kOverlayFollowerKey;
@@ -524,6 +577,7 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
     UIViewController *to = [context viewControllerForKey:UITransitionContextToViewControllerKey];
     UIView *overlay = to.isBeingPresented ? [context viewForKey:UITransitionContextToViewKey] : [context viewForKey:UITransitionContextFromViewKey];
     if (!overlay || overlay.superview != container) return;
+    sg_activePlayerOverlay = overlay;
     SGRMorphFollower *old = objc_getAssociatedObject(transition, &kFollowerKey);
     [old finish];
     SGRMorphFollower *oldOnOverlay = objc_getAssociatedObject(overlay, &kOverlayFollowerKey);
@@ -571,8 +625,48 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
 }
 %end
 
+%hook _TtC19NowPlaying_ViewImpl24NowPlayingViewController
+- (void)viewWillDisappear:(BOOL)animated {
+    %orig;
+    UIViewController *vc = (UIViewController *)self;
+    if (vc.viewIfLoaded) sg_activePlayerOverlay = vc.viewIfLoaded;
+    id<UIViewControllerTransitionCoordinator> coordinator = vc.transitionCoordinator;
+    if (!coordinator) return;
+    __weak UIView *weakView = vc.viewIfLoaded;
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        if (!ctx.isCancelled) return;
+        UIView *view = weakView;
+        if (!view || !view.window) return;
+        SGRMorphFollower *activeFollower = objc_getAssociatedObject(view, &kOverlayFollowerKey);
+        [activeFollower finish];
+        healPlayerGlassHierarchy(view);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            healPlayerGlassHierarchy(view);
+        });
+    }];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    UIView *view = ((UIViewController *)self).viewIfLoaded;
+    if (view) sg_activePlayerOverlay = view;
+    if (view.window) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            healPlayerGlassHierarchy(view);
+        });
+    }
+}
+%end
+
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
-    SGRequireClasses(@[@"SPTBarOverlayPresentationTransition"]);
+    [NSNotificationCenter.defaultCenter addObserverForName:SGPlayerTransitionEndedNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (SGPlayerIsOpen() && sg_activePlayerOverlay.window) {
+                healPlayerGlassHierarchy(sg_activePlayerOverlay);
+            }
+        });
+    }];
+    SGRequireClasses(@[@"SPTBarOverlayPresentationTransition", @"_TtC19NowPlaying_ViewImpl24NowPlayingViewController"]);
 }

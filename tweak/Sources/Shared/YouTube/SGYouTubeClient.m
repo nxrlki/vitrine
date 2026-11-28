@@ -1047,6 +1047,90 @@ void SGYouTubeInvalidateCacheForVideo(NSString *videoID) {
     os_unfair_lock_unlock(&sg_clientLock);
 }
 
+static void collectRadioRenderers(id node, NSMutableArray<NSDictionary *> *out) {
+    if ([node isKindOfClass:NSArray.class]) {
+        for (id child in (NSArray *)node) collectRadioRenderers(child, out);
+        return;
+    }
+    if (![node isKindOfClass:NSDictionary.class]) return;
+    NSDictionary *dict = (NSDictionary *)node;
+    id renderer = dict[@"playlistPanelVideoRenderer"];
+    if ([renderer isKindOfClass:NSDictionary.class]) {
+        [out addObject:renderer];
+    }
+    for (id key in dict) {
+        if ([key isEqualToString:@"playlistPanelVideoRenderer"]) continue;
+        collectRadioRenderers(dict[key], out);
+    }
+}
+
+static NSArray<SGYouTubeCandidate *> *parseInnerTubeRadio(NSDictionary *root, NSString *seedVideoID, NSUInteger limit) {
+    NSMutableArray<NSDictionary *> *renderers = [NSMutableArray array];
+    collectRadioRenderers(root, renderers);
+    NSMutableArray<SGYouTubeCandidate *> *out = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    if (seedVideoID.length) [seen addObject:seedVideoID];
+    for (NSDictionary *r in renderers) {
+        NSString *vid = [r[@"videoId"] isKindOfClass:NSString.class] ? r[@"videoId"] : nil;
+        if (vid.length != 11 || [seen containsObject:vid]) continue;
+        [seen addObject:vid];
+
+        SGYouTubeCandidate *c = [SGYouTubeCandidate new];
+        c.videoID = vid;
+        c.title = textOfRuns(r[@"title"]) ?: vid;
+        c.channelName = textOfRuns(r[@"shortBylineText"]) ?: textOfRuns(r[@"longBylineText"]) ?: @"YouTube Music";
+        c.durationSeconds = parseDurationText(textOfRuns(r[@"lengthText"]));
+        c.thumbnailURL = bestThumbnailIn(r[@"thumbnail"])
+            ?: [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", vid]];
+
+        NSArray *runs = [r[@"shortBylineText"][@"runs"] isKindOfClass:NSArray.class] ? r[@"shortBylineText"][@"runs"] : nil;
+        NSDictionary *firstRun = [runs.firstObject isKindOfClass:NSDictionary.class] ? runs.firstObject : nil;
+        NSString *browseID = [firstRun valueForKeyPath:@"navigationEndpoint.browseEndpoint.browseId"];
+        if ([browseID isKindOfClass:NSString.class]) c.channelID = browseID;
+
+        [out addObject:c];
+        if (out.count >= limit) break;
+    }
+    return out;
+}
+
+void SGYouTubeFetchRadio(NSString *videoID, NSUInteger limit,
+                         void (^completion)(NSArray<SGYouTubeCandidate *> *tracks, NSError *error)) {
+    if (videoID.length != 11) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], ytError(-1, @"Invalid seed video ID")); });
+        return;
+    }
+    NSUInteger maxResults = limit ? limit : 25;
+    NSDictionary *body = @{
+        @"videoId": videoID,
+        @"playlistId": [@"RDAMVM" stringByAppendingString:videoID],
+        @"context": @{
+            @"client": @{
+                @"clientName": @"WEB_REMIX",
+                @"clientVersion": @"1.20260707.12.00",
+                @"hl": @"en",
+                @"gl": @"US",
+            }
+        },
+    };
+    NSDictionary *headers = @{
+        @"User-Agent": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+        @"X-YouTube-Client-Name": @"67",
+        @"X-YouTube-Client-Version": @"1.20260707.12.00",
+        @"Origin": @"https://music.youtube.com",
+    };
+    postJSON(@"https://music.youtube.com/youtubei/v1/next?prettyPrint=false", headers, body, ^(id json, NSHTTPURLResponse *resp, NSError *error) {
+        if (![json isKindOfClass:NSDictionary.class] || error) {
+            SGYouTubeLog(@"radio fetch failed for %@: HTTP %ld %@", videoID, (long)resp.statusCode, error.localizedDescription ?: @"");
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], error ?: ytError(resp.statusCode, @"Radio fetch failed")); });
+            return;
+        }
+        NSArray<SGYouTubeCandidate *> *tracks = parseInnerTubeRadio(json, videoID, maxResults);
+        SGYouTubeLog(@"radio RDAMVM%@ -> %lu tracks", videoID, (unsigned long)tracks.count);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(tracks, nil); });
+    });
+}
+
 void SGYouTubeResolve(NSString *videoID,
                       void (^completion)(SGYouTubeResolvedVideo *resolved, NSError *error)) {
     if (videoID.length != 11) {

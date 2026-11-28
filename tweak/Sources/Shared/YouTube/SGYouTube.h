@@ -13,6 +13,7 @@
 #define SGKeyYouTubeCellularQuality @"spotifyglass.youtube.quality.cellular"
 #define SGKeyYouTubeAudioMode       @"spotifyglass.youtube.mvAudio"
 #define SGKeyYouTubeExtractorURL    @"spotifyglass.youtube.extractorURL"
+#define SGKeyYouTubeAutoplay        @"spotifyglass.youtube.autoplay"
 
 typedef NS_ENUM(NSInteger, SGYouTubeQualityTier) {
     SGYouTubeQuality480p = 0,
@@ -95,12 +96,15 @@ void SGYouTubeClearLogs(void);
 NSInteger SGYouTubePreferredMaxHeight(void);
 void SGYouTubeSearch(NSString *query, NSUInteger limit,
                      void (^completion)(NSArray<SGYouTubeCandidate *> *results, NSError *error));
+void SGYouTubeFetchRadio(NSString *videoID, NSUInteger limit,
+                         void (^completion)(NSArray<SGYouTubeCandidate *> *tracks, NSError *error));
 void SGYouTubeResolve(NSString *videoID,
                       void (^completion)(SGYouTubeResolvedVideo *resolved, NSError *error));
 void SGYouTubeInvalidateCacheForVideo(NSString *videoID);
 AVURLAsset *SGYouTubeAssetForVariant(SGYouTubeStreamVariant *variant, NSString *userAgent);
 void SGYouTubeProbeVariant(SGYouTubeStreamVariant *variant, NSString *userAgent,
                            void (^completion)(BOOL ok, NSInteger statusCode, NSInteger segmentCount, NSString *detail));
+AVMutableAudioMix *SGYouTubeBuildNormalizedAudioMix(AVAssetTrack *track, double loudnessDB);
 
 #pragma mark - Track <-> MV Matching
 
@@ -151,7 +155,51 @@ extern NSNotificationName const SGMVMatchDidUpdateNotification;
 - (NSString *)syncStatusText;
 @end
 
-#pragma mark - Mod Settings
+#pragma mark - Standalone Hybrid YouTube Transport (Concept B)
 
+extern NSNotificationName const SGYouTubeTransportStateDidChangeNotification;
+
+@interface SGYouTubeTransport : NSObject
++ (instancetype)shared;
+
+@property (nonatomic, readonly) BOOL active;
+@property (nonatomic, readonly) BOOL loading;
+@property (nonatomic, copy, readonly) NSString *lastError;
+@property (nonatomic, strong, readonly) SGYouTubeCandidate *currentTrack;
+@property (nonatomic, strong, readonly) SGYouTubeResolvedVideo *resolved;
+@property (nonatomic, strong, readonly) AVPlayer *videoPlayer;
+@property (nonatomic, readonly) NSInteger activeHeight;
+@property (nonatomic, copy, readonly) NSArray<NSNumber *> *availableHeights;
+@property (nonatomic, readonly) double videoAspectRatio;
+@property (nonatomic, copy, readonly) NSArray<SGYouTubeCandidate *> *userQueue;
+@property (nonatomic, copy, readonly) NSArray<SGYouTubeCandidate *> *radioQueue;
+@property (nonatomic, readonly) BOOL repeatOne;
+@property (nonatomic) BOOL videoSurfaceVisible;
+@property (nonatomic) float playbackRate;
+
+- (void)playCandidate:(SGYouTubeCandidate *)candidate;
+- (void)playNextCandidate:(SGYouTubeCandidate *)candidate;
+- (void)addCandidateToQueue:(SGYouTubeCandidate *)candidate;
+- (void)removeUserQueueItemAtIndex:(NSUInteger)index;
+- (void)clearUserQueue;
+- (void)playFromQueueAtIndex:(NSUInteger)index inRadio:(BOOL)inRadio;
+- (void)toggleRepeatOne;
+- (void)togglePlayPause;
+- (void)pause;
+- (void)resume;
+- (void)skipNext;
+- (void)skipPrevious;
+- (void)seekToSeconds:(double)seconds;
+- (void)selectHeight:(NSInteger)height;
+- (void)stop;
+- (BOOL)isPaused;
+- (double)currentTimeSeconds;
+- (double)durationSeconds;
+- (NSString *)audioStatusText;
+@end
+
+#pragma mark - Mod Settings & UI Bridge
+
+void SGYouTubeRegisterOpenSearchHandler(void (^handler)(UIViewController *presenter));
 NSString *SGYouTubeSummary(void);
 UIViewController *SGYouTubeSettingsPage(void);

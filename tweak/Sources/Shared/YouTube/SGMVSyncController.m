@@ -93,7 +93,7 @@ static void ytTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrames, 
     }
 }
 
-static AVMutableAudioMix *buildAudioMixForTrack(AVAssetTrack *track, double loudnessDB) {
+AVMutableAudioMix *SGYouTubeBuildNormalizedAudioMix(AVAssetTrack *track, double loudnessDB) {
     if (!track) return nil;
     SGYTAudioTapContext *ctx = calloc(1, sizeof(SGYTAudioTapContext));
     ctx->loudnessDB = loudnessDB;
@@ -406,6 +406,7 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 
 - (void)startInternalWithMatch:(SGYouTubeMatch *)match isRetry:(BOOL)isRetry {
     if (!match.videoID.length || !SGEnabled(SGKeyYouTubeEnabled)) return;
+    if ([SGYouTubeTransport shared].active) [[SGYouTubeTransport shared] stop];
     [self tearDownPlayers];
     if (!isRetry) _retriedResolveOnError = NO;
 
@@ -593,7 +594,7 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 
     [aAsset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
         AVAssetTrack *track = tracks.firstObject;
-        AVMutableAudioMix *mix = buildAudioMixForTrack(track, loudness);
+        AVMutableAudioMix *mix = SGYouTubeBuildNormalizedAudioMix(track, loudness);
         dispatch_async(dispatch_get_main_queue(), ^{
             SGMVSyncController *strong = weakSelf;
             if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo || strong->_audioSwitchToken != token) return;

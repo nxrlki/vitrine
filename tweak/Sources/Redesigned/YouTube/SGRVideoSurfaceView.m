@@ -114,16 +114,16 @@ static void attachPressFeedback(UIButton *btn) {
     }] forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
 }
 
-static UIMenu *buildQualityMenu(SGMVSyncController *sync) {
+static UIMenu *buildQualityMenuFrom(NSArray<NSNumber *> *heights, NSInteger activeHeight, void (^onSelect)(NSInteger height)) {
     NSMutableArray<UIAction *> *actions = [NSMutableArray array];
-    NSArray<NSNumber *> *heights = sync.availableHeights.count ? sync.availableHeights : @[@480, @720, @1080];
-    for (NSNumber *h in heights) {
+    NSArray<NSNumber *> *list = heights.count ? heights : @[@480, @720, @1080];
+    for (NSNumber *h in list) {
         NSInteger height = h.integerValue;
         NSString *title = [NSString stringWithFormat:@"%ldp", (long)height];
         UIAction *act = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(UIAction *action) {
-            [sync selectHeight:height];
+            if (onSelect) onSelect(height);
         }];
-        if (sync.activeHeight == height) act.state = UIMenuElementStateOn;
+        if (activeHeight == height) act.state = UIMenuElementStateOn;
         [actions addObject:act];
     }
     return [UIMenu menuWithTitle:@"Video Quality" children:actions];
@@ -301,12 +301,32 @@ static NSString *formatMMSS(double seconds) {
 }
 
 - (void)updatePosterOpacityAnimated:(BOOL)animated {
-    SGMVSyncController *sync = [SGMVSyncController shared];
-    BOOL videoReady = (_playerLayer.readyForDisplay && _playerLayer.player != nil && !sync.loading);
+    BOOL videoReady = NO;
+    if (_standaloneMode) {
+        SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+        videoReady = (_playerLayer.readyForDisplay && _playerLayer.player != nil && !xt.loading);
+    } else {
+        SGMVSyncController *sync = [SGMVSyncController shared];
+        videoReady = (_playerLayer.readyForDisplay && _playerLayer.player != nil && !sync.loading);
+    }
     CGFloat target = videoReady ? 0.0 : 1.0;
     if (fabs(_poster.alpha - target) < 0.01) return;
     if (animated) SGRAnimate(SGRMotionFade, ^{ self->_poster.alpha = target; }, nil);
     else _poster.alpha = target;
+}
+
+- (void)setStandaloneMode:(BOOL)standaloneMode {
+    if (_standaloneMode == standaloneMode) return;
+    _standaloneMode = standaloneMode;
+    UIButtonConfiguration *pCfg = _pickerBtn.configuration;
+    if (pCfg) {
+        pCfg.image = [UIImage systemImageNamed:(standaloneMode ? @"list.bullet" : @"film")];
+        _pickerBtn.configuration = pCfg;
+    }
+    _pickerBtn.accessibilityLabel = standaloneMode ? @"Up Next Queue" : @"Choose Music Video";
+    _audioBtn.hidden = standaloneMode;
+    _nudgeBtn.hidden = standaloneMode;
+    [self refreshState];
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
@@ -340,8 +360,13 @@ static NSString *formatMMSS(double seconds) {
 - (void)restartHideTimer {
     [_hideTimer invalidate];
     _hideTimer = nil;
-    SGMVSyncController *sync = [SGMVSyncController shared];
-    if (!sync.active || sync.loading || sync.lastError.length || [sync isPaused]) return;
+    if (_standaloneMode) {
+        SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+        if (!xt.active || xt.loading || xt.lastError.length || [xt isPaused]) return;
+    } else {
+        SGMVSyncController *sync = [SGMVSyncController shared];
+        if (!sync.active || sync.loading || sync.lastError.length || [sync isPaused]) return;
+    }
     __weak SGRVideoSurfaceView *weakSelf = self;
     _hideTimer = [NSTimer scheduledTimerWithTimeInterval:kControlHideDelay repeats:NO block:^(NSTimer *timer) {
         [weakSelf setControlsShown:NO animated:YES];
@@ -355,6 +380,7 @@ static NSString *formatMMSS(double seconds) {
 - (void)handlePicker {
     [self restartHideTimer];
     if (self.onOpenPicker) self.onOpenPicker(_pickerBtn);
+    else if (_standaloneMode) SGRPresentYouTubeQueueSheet(nil);
     else SGRYouTubePresentVideoPicker(_pickerBtn);
 }
 
@@ -365,14 +391,45 @@ static NSString *formatMMSS(double seconds) {
 
 - (void)handleAudioToggle {
     [self restartHideTimer];
+    if (_standaloneMode) return;
     SGMVSyncController *sync = [SGMVSyncController shared];
     SGYouTubeMVAudioMode next = (sync.audioMode == SGYouTubeMVAudioTrack) ? SGYouTubeMVAudioVideo : SGYouTubeMVAudioTrack;
     [sync setAudioMode:next];
 }
 
 - (void)refreshState {
-    SGMVSyncController *sync = [SGMVSyncController shared];
-    AVPlayer *targetPlayer = SGRLandscapeMVShowing() ? nil : sync.videoPlayer;
+    AVPlayer *targetPlayer = nil;
+    NSString *vid = nil;
+    NSURL *thumbURL = nil;
+    BOOL isLoading = NO;
+    NSString *errText = nil;
+    NSInteger activeH = 0;
+    NSArray<NSNumber *> *availH = nil;
+    BOOL pausedState = NO;
+
+    if (_standaloneMode) {
+        SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+        targetPlayer = SGRLandscapeMVShowing() ? nil : xt.videoPlayer;
+        vid = xt.currentTrack.videoID;
+        thumbURL = xt.currentTrack.thumbnailURL;
+        isLoading = xt.loading;
+        errText = xt.lastError;
+        activeH = xt.activeHeight;
+        availH = xt.availableHeights;
+        pausedState = [xt isPaused];
+    } else {
+        SGMVSyncController *sync = [SGMVSyncController shared];
+        targetPlayer = SGRLandscapeMVShowing() ? nil : sync.videoPlayer;
+        SGYouTubeMatch *match = sync.activeMatch ?: sync.currentTrackMatch;
+        vid = match.videoID;
+        thumbURL = match.thumbnailURL;
+        isLoading = sync.loading;
+        errText = sync.lastError;
+        activeH = sync.activeHeight;
+        availH = sync.availableHeights;
+        pausedState = [sync isPaused];
+    }
+
     if (_playerLayer.player != targetPlayer) {
         if (!_readyToDisplayObserved) {
             [_playerLayer addObserver:self forKeyPath:@"readyForDisplay" options:NSKeyValueObservingOptionNew context:nil];
@@ -385,36 +442,50 @@ static NSString *formatMMSS(double seconds) {
     }
     [self updatePosterOpacityAnimated:(self.window != nil)];
 
-    SGYouTubeMatch *match = sync.activeMatch ?: sync.currentTrackMatch;
-    if (match && ![_loadedVideoID isEqualToString:match.videoID]) {
-        _loadedVideoID = match.videoID;
-        applyThumbnailToImageView(_poster, match.thumbnailURL, match.videoID);
+    if (vid.length && ![_loadedVideoID isEqualToString:vid]) {
+        _loadedVideoID = [vid copy];
+        applyThumbnailToImageView(_poster, thumbURL, vid);
     }
 
-    if (sync.loading) {
+    if (isLoading) {
         [_spinner startAnimating];
     } else {
         [_spinner stopAnimating];
     }
 
-    if (sync.lastError.length && !sync.loading) {
-        _errorLabel.text = [NSString stringWithFormat:@"Video unavailable\n%@", sync.lastError];
+    if (errText.length && !isLoading) {
+        _errorLabel.text = [NSString stringWithFormat:@"Video unavailable\n%@", errText];
         _errorLabel.hidden = NO;
     } else {
         _errorLabel.hidden = YES;
     }
 
-    NSString *qLabel = sync.activeHeight > 0 ? [NSString stringWithFormat:@"%ldp", (long)sync.activeHeight] : @"Auto";
+    NSString *qLabel = activeH > 0 ? [NSString stringWithFormat:@"%ldp", (long)activeH] : @"Auto";
     updateGlassPillButton(_qualityBtn, qLabel, nil, NO, YES);
-    _qualityBtn.menu = buildQualityMenu(sync);
+    _qualityBtn.menu = buildQualityMenuFrom(availH, activeH, ^(NSInteger h) {
+        if (self->_standaloneMode) [[SGYouTubeTransport shared] selectHeight:h];
+        else [[SGMVSyncController shared] selectHeight:h];
+    });
 
-    BOOL isVideoAudio = (sync.audioMode == SGYouTubeMVAudioVideo);
-    updateGlassPillButton(_audioBtn, isVideoAudio ? @"Video Audio" : @"Track Audio",
-                          isVideoAudio ? @"speaker.wave.2.fill" : @"waveform", isVideoAudio, NO);
-    _nudgeBtn.menu = buildNudgeMenu(sync);
-    _syncLabel.text = [sync syncStatusText];
+    if (_standaloneMode) {
+        SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+        _audioBtn.hidden = YES;
+        _nudgeBtn.hidden = YES;
+        updateGlassPillButton(_closeBtn, @"Cover", @"photo.on.rectangle", NO, NO);
+        _syncLabel.text = [xt audioStatusText];
+    } else {
+        SGMVSyncController *sync = [SGMVSyncController shared];
+        _audioBtn.hidden = NO;
+        _nudgeBtn.hidden = NO;
+        updateGlassPillButton(_closeBtn, @"Artwork", @"photo.on.rectangle", NO, NO);
+        BOOL isVideoAudio = (sync.audioMode == SGYouTubeMVAudioVideo);
+        updateGlassPillButton(_audioBtn, isVideoAudio ? @"Video Audio" : @"Track Audio",
+                              isVideoAudio ? @"speaker.wave.2.fill" : @"waveform", isVideoAudio, NO);
+        _nudgeBtn.menu = buildNudgeMenu(sync);
+        _syncLabel.text = [sync syncStatusText];
+    }
 
-    BOOL paused = [sync isPaused] && !SGRReduceMotion();
+    BOOL paused = pausedState && !SGRReduceMotion();
     if (paused != _pausedScaleApplied) {
         _pausedScaleApplied = paused;
         CGFloat scale = paused ? 0.96 : 1.0;
@@ -428,7 +499,7 @@ static NSString *formatMMSS(double seconds) {
     }
 
     [self setNeedsLayout];
-    if (sync.loading || sync.lastError.length) {
+    if (isLoading || errText.length) {
         [self setControlsShown:YES animated:NO];
     } else if (_controlsVisible) {
         [self restartHideTimer];
@@ -440,8 +511,7 @@ static NSString *formatMMSS(double seconds) {
     CGRect bounds = self.bounds;
     if (CGRectIsEmpty(bounds)) return;
 
-    SGMVSyncController *sync = [SGMVSyncController shared];
-    double aspect = sync.videoAspectRatio;
+    double aspect = _standaloneMode ? [SGYouTubeTransport shared].videoAspectRatio : [SGMVSyncController shared].videoAspectRatio;
     if (aspect < 1.0 || aspect > 2.4) aspect = 16.0 / 9.0;
 
     CGFloat w = bounds.size.width;
@@ -479,29 +549,39 @@ static NSString *formatMMSS(double seconds) {
     _fullscreenBtn.center = CGPointMake(cardRect.size.width - pad - kCircleSide * 0.5, pad + kPillHeight * 0.5);
 
     CGFloat gap = 8.0;
-    CGFloat rowW = _closeBtn.bounds.size.width + gap + _audioBtn.bounds.size.width + gap + kCircleSide + gap + kCircleSide;
     CGFloat stripY = CGRectGetMaxY(cardRect) + stripGap;
     _stripView.frame = CGRectMake(0, stripY, w, kPillHeight);
-
-    CGFloat x = MAX(0.0, floor((w - rowW) * 0.5));
     CGFloat midY = kPillHeight * 0.5;
-    _closeBtn.center = CGPointMake(x + _closeBtn.bounds.size.width * 0.5, midY);
-    x += _closeBtn.bounds.size.width + gap;
 
-    _audioBtn.center = CGPointMake(x + _audioBtn.bounds.size.width * 0.5, midY);
-    x += _audioBtn.bounds.size.width + gap;
+    if (_standaloneMode) {
+        CGFloat rowW = _closeBtn.bounds.size.width + gap + kCircleSide;
+        CGFloat x = MAX(0.0, floor((w - rowW) * 0.5));
+        _closeBtn.center = CGPointMake(x + _closeBtn.bounds.size.width * 0.5, midY);
+        x += _closeBtn.bounds.size.width + gap;
+        _pickerBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
+    } else {
+        CGFloat rowW = _closeBtn.bounds.size.width + gap + _audioBtn.bounds.size.width + gap + kCircleSide + gap + kCircleSide;
+        CGFloat x = MAX(0.0, floor((w - rowW) * 0.5));
+        _closeBtn.center = CGPointMake(x + _closeBtn.bounds.size.width * 0.5, midY);
+        x += _closeBtn.bounds.size.width + gap;
 
-    _nudgeBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
-    x += kCircleSide + gap;
+        _audioBtn.center = CGPointMake(x + _audioBtn.bounds.size.width * 0.5, midY);
+        x += _audioBtn.bounds.size.width + gap;
 
-    _pickerBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
+        _nudgeBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
+        x += kCircleSide + gap;
+
+        _pickerBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
+    }
 
     // Re-assert glass at subviews[0] after UIButtonConfiguration layout updates (SGRGlass.m:104).
     SGRGlassCapsuleInside(_qualityBtn, kMVGlassKey, _qualityBtn.bounds.size, NO);
     SGRGlassInside(_fullscreenBtn, kMVGlassKey, kCircleSide);
     SGRGlassCapsuleInside(_closeBtn, kMVGlassKey, _closeBtn.bounds.size, NO);
-    SGRGlassCapsuleInside(_audioBtn, kMVGlassKey, _audioBtn.bounds.size, sync.audioMode == SGYouTubeMVAudioVideo);
-    SGRGlassInside(_nudgeBtn, kMVGlassKey, kCircleSide);
+    if (!_standaloneMode) {
+        SGRGlassCapsuleInside(_audioBtn, kMVGlassKey, _audioBtn.bounds.size, [SGMVSyncController shared].audioMode == SGYouTubeMVAudioVideo);
+        SGRGlassInside(_nudgeBtn, kMVGlassKey, kCircleSide);
+    }
     SGRGlassInside(_pickerBtn, kMVGlassKey, kCircleSide);
 
     _syncLabel.frame = CGRectMake(8, CGRectGetMaxY(_stripView.frame) + labelGap, MAX(0, w - 16), labelH);
@@ -548,6 +628,7 @@ static BOOL sg_mvLandscapeShut;
     NSString *_loadedVideoID;
     id _stateObserver;
     id _matchObserver;
+    id _ytObserver;
 }
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
@@ -673,6 +754,10 @@ static BOOL sg_mvLandscapeShut;
                                                                  usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf syncUI]; });
     }];
+    _ytObserver = [NSNotificationCenter.defaultCenter addObserverForName:SGYouTubeTransportStateDidChangeNotification object:nil queue:nil
+                                                              usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf syncUI]; });
+    }];
 
     _controlsVisible = YES;
     [self syncUI];
@@ -685,6 +770,7 @@ static BOOL sg_mvLandscapeShut;
     [_tickTimer invalidate];
     if (_stateObserver) [NSNotificationCenter.defaultCenter removeObserver:_stateObserver];
     if (_matchObserver) [NSNotificationCenter.defaultCenter removeObserver:_matchObserver];
+    if (_ytObserver) [NSNotificationCenter.defaultCenter removeObserver:_ytObserver];
 }
 
 - (void)startTick {
@@ -696,48 +782,79 @@ static BOOL sg_mvLandscapeShut;
 }
 
 - (void)updateTimeline {
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    BOOL standalone = xt.active;
     SGMVSyncController *sync = [SGMVSyncController shared];
-    double dur = [sync currentDurationSeconds];
-    double pos = [sync currentPlaybackTimeSeconds];
+    double dur = standalone ? [xt durationSeconds] : [sync currentDurationSeconds];
+    double pos = standalone ? [xt currentTimeSeconds] : [sync currentPlaybackTimeSeconds];
     if (!_draggingScrubber) {
         _scrubber.maximumValue = MAX(1.0, (float)dur);
         _scrubber.value = (float)MIN(dur, MAX(0.0, pos));
         _elapsedLabel.text = formatMMSS(pos);
         _remainingLabel.text = [@"-" stringByAppendingString:formatMMSS(MAX(0.0, dur - pos))];
     }
-    BOOL paused = [sync isPaused];
+    BOOL paused = standalone ? [xt isPaused] : [sync isPaused];
     UIImageSymbolConfiguration *bigCfg = [UIImageSymbolConfiguration configurationWithPointSize:28 weight:UIImageSymbolWeightBold];
     [_playBtn setImage:[UIImage systemImageNamed:(paused ? @"play.fill" : @"pause.fill") withConfiguration:bigCfg]
               forState:UIControlStateNormal];
 }
 
 - (void)syncUI {
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    BOOL standalone = xt.active;
     SGMVSyncController *sync = [SGMVSyncController shared];
-    if (_playerLayer.player != sync.videoPlayer) {
+    AVPlayer *targetPlayer = standalone ? xt.videoPlayer : sync.videoPlayer;
+    if (_playerLayer.player != targetPlayer) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        _playerLayer.player = sync.videoPlayer;
+        _playerLayer.player = targetPlayer;
         [CATransaction commit];
     }
-    SGYouTubeMatch *match = sync.activeMatch ?: sync.currentTrackMatch;
-    if (match && ![_loadedVideoID isEqualToString:match.videoID]) {
-        _loadedVideoID = match.videoID;
-        applyThumbnailToImageView(_poster, match.thumbnailURL, match.videoID);
+
+    if (standalone) {
+        SGYouTubeCandidate *c = xt.currentTrack;
+        if (c.videoID.length && ![_loadedVideoID isEqualToString:c.videoID]) {
+            _loadedVideoID = [c.videoID copy];
+            applyThumbnailToImageView(_poster, c.thumbnailURL, c.videoID);
+        }
+        _poster.hidden = (xt.videoPlayer != nil && !xt.loading);
+        _titleLabel.text = c.title ?: @"YouTube";
+        _artistLabel.text = c.channelName ?: @"YouTube";
+
+        NSString *qLabel = xt.activeHeight > 0 ? [NSString stringWithFormat:@"%ldp", (long)xt.activeHeight] : @"Auto";
+        updateGlassPillButton(_qualityBtn, qLabel, nil, NO, YES);
+        _qualityBtn.menu = buildQualityMenuFrom(xt.availableHeights, xt.activeHeight, ^(NSInteger h) {
+            [[SGYouTubeTransport shared] selectHeight:h];
+        });
+        _audioBtn.hidden = YES;
+        _nudgeBtn.hidden = YES;
+        _pickerBtn.hidden = YES;
+    } else {
+        SGYouTubeMatch *match = sync.activeMatch ?: sync.currentTrackMatch;
+        if (match && ![_loadedVideoID isEqualToString:match.videoID]) {
+            _loadedVideoID = match.videoID;
+            applyThumbnailToImageView(_poster, match.thumbnailURL, match.videoID);
+        }
+        _poster.hidden = (sync.videoPlayer != nil && !sync.loading);
+
+        SPTPlayerTrack *track = SGPlayerState().track;
+        _titleLabel.text = track.trackTitle ?: (match.title ?: @"Music Video");
+        _artistLabel.text = track.artistName ?: (match.channelName ?: @"YouTube");
+
+        NSString *qLabel = sync.activeHeight > 0 ? [NSString stringWithFormat:@"%ldp", (long)sync.activeHeight] : @"Auto";
+        updateGlassPillButton(_qualityBtn, qLabel, nil, NO, YES);
+        _qualityBtn.menu = buildQualityMenuFrom(sync.availableHeights, sync.activeHeight, ^(NSInteger h) {
+            [[SGMVSyncController shared] selectHeight:h];
+        });
+
+        _audioBtn.hidden = NO;
+        _nudgeBtn.hidden = NO;
+        _pickerBtn.hidden = NO;
+        BOOL isVideoAudio = (sync.audioMode == SGYouTubeMVAudioVideo);
+        updateGlassPillButton(_audioBtn, isVideoAudio ? @"Video Audio" : @"Track Audio",
+                              isVideoAudio ? @"speaker.wave.2.fill" : @"waveform", isVideoAudio, NO);
+        _nudgeBtn.menu = buildNudgeMenu(sync);
     }
-    _poster.hidden = (sync.videoPlayer != nil && !sync.loading);
-
-    SPTPlayerTrack *track = SGPlayerState().track;
-    _titleLabel.text = track.trackTitle ?: (match.title ?: @"Music Video");
-    _artistLabel.text = track.artistName ?: (match.channelName ?: @"YouTube");
-
-    NSString *qLabel = sync.activeHeight > 0 ? [NSString stringWithFormat:@"%ldp", (long)sync.activeHeight] : @"Auto";
-    updateGlassPillButton(_qualityBtn, qLabel, nil, NO, YES);
-    _qualityBtn.menu = buildQualityMenu(sync);
-
-    BOOL isVideoAudio = (sync.audioMode == SGYouTubeMVAudioVideo);
-    updateGlassPillButton(_audioBtn, isVideoAudio ? @"Video Audio" : @"Track Audio",
-                          isVideoAudio ? @"speaker.wave.2.fill" : @"waveform", isVideoAudio, NO);
-    _nudgeBtn.menu = buildNudgeMenu(sync);
 
     [self updateTimeline];
     [self.view setNeedsLayout];
@@ -772,7 +889,8 @@ static BOOL sg_mvLandscapeShut;
 - (void)restartHideTimer {
     [_hideTimer invalidate];
     _hideTimer = nil;
-    if ([[SGMVSyncController shared] isPaused] || UIAccessibilityIsVoiceOverRunning()) return;
+    BOOL paused = [SGYouTubeTransport shared].active ? [[SGYouTubeTransport shared] isPaused] : [[SGMVSyncController shared] isPaused];
+    if (paused || UIAccessibilityIsVoiceOverRunning()) return;
     __weak SGRLandscapeMVController *weakSelf = self;
     _hideTimer = [NSTimer scheduledTimerWithTimeInterval:kControlHideDelay repeats:NO block:^(NSTimer *timer) {
         SGRLandscapeMVController *strongSelf = weakSelf;
@@ -794,28 +912,33 @@ static BOOL sg_mvLandscapeShut;
 
 - (void)handleAudioToggle {
     [self restartHideTimer];
+    if ([SGYouTubeTransport shared].active) return;
     SGMVSyncController *sync = [SGMVSyncController shared];
     [sync setAudioMode:(sync.audioMode == SGYouTubeMVAudioTrack ? SGYouTubeMVAudioVideo : SGYouTubeMVAudioTrack)];
 }
 
 - (void)handlePicker {
     [self restartHideTimer];
+    if ([SGYouTubeTransport shared].active) return;
     SGRYouTubePresentVideoPicker(_pickerBtn);
 }
 
 - (void)handlePrev {
     [self restartHideTimer];
-    [SGPlayer() skipToPreviousTrackWithOptions:nil];
+    if ([SGYouTubeTransport shared].active) [[SGYouTubeTransport shared] skipPrevious];
+    else [SGPlayer() skipToPreviousTrackWithOptions:nil];
 }
 
 - (void)handlePlayPause {
     [self restartHideTimer];
-    [[SGMVSyncController shared] togglePlayPause];
+    if ([SGYouTubeTransport shared].active) [[SGYouTubeTransport shared] togglePlayPause];
+    else [[SGMVSyncController shared] togglePlayPause];
 }
 
 - (void)handleNext {
     [self restartHideTimer];
-    [SGPlayer() skipToNextTrackWithOptions:nil];
+    if ([SGYouTubeTransport shared].active) [[SGYouTubeTransport shared] skipNext];
+    else [SGPlayer() skipToNextTrackWithOptions:nil];
 }
 
 - (void)scrubberDown {
@@ -833,7 +956,8 @@ static BOOL sg_mvLandscapeShut;
 - (void)scrubberUp {
     double target = _scrubber.value;
     _draggingScrubber = NO;
-    [[SGMVSyncController shared] seekToSeconds:target];
+    if ([SGYouTubeTransport shared].active) [[SGYouTubeTransport shared] seekToSeconds:target];
+    else [[SGMVSyncController shared] seekToSeconds:target];
     [self restartHideTimer];
 }
 
@@ -858,15 +982,19 @@ static BOOL sg_mvLandscapeShut;
     _closeBtn.frame = CGRectMake(left, top, kCircleSide, kCircleSide);
 
     CGFloat barRight = right;
-    _pickerBtn.frame = CGRectMake(barRight - kCircleSide, top, kCircleSide, kCircleSide);
-    barRight = CGRectGetMinX(_pickerBtn.frame) - 8;
-
-    _nudgeBtn.frame = CGRectMake(barRight - kCircleSide, top, kCircleSide, kCircleSide);
-    barRight = CGRectGetMinX(_nudgeBtn.frame) - 8;
-
-    _audioBtn.frame = CGRectMake(barRight - _audioBtn.bounds.size.width, top + (kCircleSide - kPillHeight) * 0.5,
-                                 _audioBtn.bounds.size.width, kPillHeight);
-    barRight = CGRectGetMinX(_audioBtn.frame) - 8;
+    if (!_pickerBtn.hidden) {
+        _pickerBtn.frame = CGRectMake(barRight - kCircleSide, top, kCircleSide, kCircleSide);
+        barRight = CGRectGetMinX(_pickerBtn.frame) - 8;
+    }
+    if (!_nudgeBtn.hidden) {
+        _nudgeBtn.frame = CGRectMake(barRight - kCircleSide, top, kCircleSide, kCircleSide);
+        barRight = CGRectGetMinX(_nudgeBtn.frame) - 8;
+    }
+    if (!_audioBtn.hidden) {
+        _audioBtn.frame = CGRectMake(barRight - _audioBtn.bounds.size.width, top + (kCircleSide - kPillHeight) * 0.5,
+                                     _audioBtn.bounds.size.width, kPillHeight);
+        barRight = CGRectGetMinX(_audioBtn.frame) - 8;
+    }
 
     _qualityBtn.frame = CGRectMake(barRight - _qualityBtn.bounds.size.width, top + (kCircleSide - kPillHeight) * 0.5,
                                    _qualityBtn.bounds.size.width, kPillHeight);
@@ -891,9 +1019,11 @@ static BOOL sg_mvLandscapeShut;
 
     SGRGlassInside(_closeBtn, kMVGlassKey, kCircleSide);
     SGRGlassCapsuleInside(_qualityBtn, kMVGlassKey, _qualityBtn.bounds.size, NO);
-    SGRGlassCapsuleInside(_audioBtn, kMVGlassKey, _audioBtn.bounds.size, [SGMVSyncController shared].audioMode == SGYouTubeMVAudioVideo);
-    SGRGlassInside(_nudgeBtn, kMVGlassKey, kCircleSide);
-    SGRGlassInside(_pickerBtn, kMVGlassKey, kCircleSide);
+    if (!_audioBtn.hidden) {
+        SGRGlassCapsuleInside(_audioBtn, kMVGlassKey, _audioBtn.bounds.size, [SGMVSyncController shared].audioMode == SGYouTubeMVAudioVideo);
+    }
+    if (!_nudgeBtn.hidden) SGRGlassInside(_nudgeBtn, kMVGlassKey, kCircleSide);
+    if (!_pickerBtn.hidden) SGRGlassInside(_pickerBtn, kMVGlassKey, kCircleSide);
 }
 
 @end
@@ -977,8 +1107,11 @@ static void mvOrientationChanged(void) {
     if (!SGRedesignedUI() || !SGEnabled(SGKeyYouTubeEnabled)) return;
     UIDeviceOrientation orientation = UIDevice.currentDevice.orientation;
     SGMVSyncController *sync = [SGMVSyncController shared];
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    BOOL canOpen = (sync.active && sync.surfaceVisible && !SGRPlayerLyricsOpen())
+        || (xt.active && xt.videoSurfaceVisible);
     if (UIDeviceOrientationIsLandscape(orientation)) {
-        if (!sg_mvLandscapeShut && sync.active && sync.surfaceVisible && !SGRPlayerLyricsOpen()) {
+        if (!sg_mvLandscapeShut && canOpen) {
             SGRShowLandscapeMV(YES);
         }
     } else if (orientation == UIDeviceOrientationPortrait) {

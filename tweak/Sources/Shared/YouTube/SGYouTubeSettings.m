@@ -56,6 +56,12 @@
 
 #pragma mark - Settings Page
 
+static void (^sg_openSearchHandler)(UIViewController *presenter);
+
+void SGYouTubeRegisterOpenSearchHandler(void (^handler)(UIViewController *presenter)) {
+    sg_openSearchHandler = [handler copy];
+}
+
 static NSString *const kQualityNames[] = {@"480p", @"720p", @"1080p", @"Max (1440p / 4K)"};
 
 NSString *SGYouTubeSummary(void) {
@@ -163,6 +169,20 @@ UIViewController *SGYouTubeSettingsPage(void) {
     SGModRow *enabled = SGSwitchRow(@"YouTube Music Videos", @"Show Canvas / Video switch on Spotify tracks", SGKeyYouTubeEnabled);
     SGModRow *autoMatch = SGSwitchRow(@"Auto-match playing tracks", @"Verify official YouTube MVs automatically", SGKeyYouTubeAutoMatch);
     autoMatch.waitsOn = SGKeyYouTubeEnabled;
+    SGModRow *autoplay = SGSwitchRow(@"Autoplay related tracks", @"Continue with YouTube Music Radio when queue ends", SGKeyYouTubeAutoplay);
+    autoplay.waitsOn = SGKeyYouTubeEnabled;
+
+    SGModRow *searchNow = SGActionRow(@"Search & play YouTube…", @"Stream any YouTube MV or cover through Vitrine DSP", ^{
+        if (!SGEnabled(SGKeyYouTubeEnabled)) {
+            showSimpleAlert(@"YouTube Disabled", @"Enable YouTube Music Videos above to search and stream YouTube tracks.");
+            return;
+        }
+        if (sg_openSearchHandler) {
+            sg_openSearchHandler(weakPage ?: SGTopController());
+        } else {
+            showSimpleAlert(@"Redesigned UI Required", @"The standalone YouTube player and search interface require Vitrine Redesigned UI.");
+        }
+    });
 
     SGModRow *wifiQ = SGChoiceRow(@"Wi-Fi quality", nil, SGKeyYouTubeWiFiQuality,
                                   @[@"480p", @"720p", @"1080p", @"Max (1440p / 4K)"], SGYouTubeQuality1080p);
@@ -194,11 +214,11 @@ UIViewController *SGYouTubeSettingsPage(void) {
     });
 
     SGModPage *page = [[SGModPage alloc] initWithTitle:@"YouTube & Music Videos"
-        intro:@"Plays verified YouTube Music Videos inside the Redesigned player over Spotify Free, keeping Spotify's audio and Audio Effects by default."
+        intro:@"Plays verified YouTube Music Videos on Spotify Free and lets you search and stream any YouTube track standalone with loudness normalization and Audio Effects."
         sections:@[
-            SGSection(nil, @[enabled, autoMatch]),
+            SGSection(nil, @[enabled, autoMatch, autoplay, searchNow]),
             SGNotedSection(@"Playback & Quality", @[wifiQ, cellQ, audioMode],
-                           @"Track audio mode uses onset cross-correlation to align cinematic MV intros. Video audio mode applies YouTube's loudnessDb gain before Audio Effects DSP."),
+                           @"Track audio mode uses onset cross-correlation to align cinematic MV intros. Standalone & Video audio apply YouTube's loudnessDb gain before Audio Effects DSP."),
             SGNotedSection(@"Extraction", @[customURL],
                            @"Built-in InnerTube + JavaScriptCore decipher runs on-device with no server required. Add a personal Piped or yt-dlp endpoint only as a fallback."),
             SGSection(@"Diagnostics", @[testBtn, logsRow, clearCache]),

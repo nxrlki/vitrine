@@ -1,0 +1,785 @@
+// Hybrid YouTube Unified Search UI & Quick Sheet for Vitrine Redesigned (Phase 2).
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import "Core/SGCore.h"
+#import "Redesigned/Kit/SGRKit.h"
+#import "Redesigned/Search/Search.h"
+#import "Shared/YouTube/SGYouTube.h"
+#import "SGRYouTubeMV.h"
+
+static char kBrowseRowKey;
+static char kBrowseBtnKey;
+static char kBrowseBtnGlassKey;
+static char kHeaderStateKey;
+static char kObs2Key;
+static char kThumbURLKey;
+
+static NSString *ytSearchDurationString(double seconds) {
+    if (!isfinite(seconds) || seconds <= 0) return @"";
+    NSInteger total = (NSInteger)llround(seconds);
+    NSInteger hrs = total / 3600;
+    NSInteger mins = (total % 3600) / 60;
+    NSInteger secs = total % 60;
+    if (hrs > 0) return [NSString stringWithFormat:@"%ld:%02ld:%02ld", (long)hrs, (long)mins, (long)secs];
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)mins, (long)secs];
+}
+
+static void ytLoadCellThumb(UIImageView *iv, NSURL *url, NSString *videoID) {
+    if (!iv) return;
+    NSString *key = videoID ?: url.absoluteString;
+    NSString *prev = objc_getAssociatedObject(iv, &kThumbURLKey);
+    if (key.length && [prev isEqualToString:key] && iv.image) return;
+    objc_setAssociatedObject(iv, &kThumbURLKey, key, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    iv.image = nil;
+    if (!url || !key.length) return;
+    __weak UIImageView *weakIV = iv;
+    [[NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (!data.length) return;
+        UIImage *img = [UIImage imageWithData:data];
+        if (!img) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIImageView *strongIV = weakIV;
+            if (!strongIV) return;
+            NSString *expected = objc_getAssociatedObject(strongIV, &kThumbURLKey);
+            if ([expected isEqualToString:key]) {
+                strongIV.image = img;
+            }
+        });
+    }] resume];
+}
+
+#pragma mark - Result Cell & Results View
+
+@interface SGRYouTubeSearchCell : UITableViewCell
+@property (nonatomic, strong) UIImageView *thumbView;
+@property (nonatomic, strong) UILabel *durationBadge;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *channelLabel;
+@property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) SGYouTubeCandidate *candidate;
+@end
+
+@implementation SGRYouTubeSearchCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    if (!(self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) return nil;
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.backgroundColor = UIColor.clearColor;
+    self.contentView.backgroundColor = UIColor.clearColor;
+    UIView *selBg = [UIView new];
+    selBg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    self.selectedBackgroundView = selBg;
+
+    _thumbView = [UIImageView new];
+    _thumbView.translatesAutoresizingMaskIntoConstraints = NO;
+    _thumbView.contentMode = UIViewContentModeScaleAspectFill;
+    _thumbView.clipsToBounds = YES;
+    _thumbView.layer.cornerRadius = SGRRadiusCover;
+    _thumbView.layer.cornerCurve = kCACornerCurveContinuous;
+    _thumbView.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    [self.contentView addSubview:_thumbView];
+
+    _durationBadge = [UILabel new];
+    _durationBadge.translatesAutoresizingMaskIntoConstraints = NO;
+    _durationBadge.font = SGRMonospacedDigitsFont([UIFont systemFontOfSize:10 weight:UIFontWeightSemibold]);
+    _durationBadge.textColor = UIColor.whiteColor;
+    _durationBadge.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.78];
+    _durationBadge.textAlignment = NSTextAlignmentCenter;
+    _durationBadge.layer.cornerRadius = 4;
+    _durationBadge.layer.masksToBounds = YES;
+    [_thumbView addSubview:_durationBadge];
+
+    _titleLabel = [UILabel new];
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    _titleLabel.textColor = SGRPrimary();
+    _titleLabel.numberOfLines = 2;
+    [self.contentView addSubview:_titleLabel];
+
+    _channelLabel = [UILabel new];
+    _channelLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _channelLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
+    _channelLabel.textColor = SGRSecondary();
+    _channelLabel.numberOfLines = 1;
+    [self.contentView addSubview:_channelLabel];
+
+    _moreButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _moreButton.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIFontWeightSemibold];
+    [_moreButton setImage:[UIImage systemImageNamed:@"ellipsis" withConfiguration:symCfg] forState:UIControlStateNormal];
+    _moreButton.tintColor = SGRSecondary();
+    _moreButton.showsMenuAsPrimaryAction = YES;
+    [self.contentView addSubview:_moreButton];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_thumbView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:SGRSideMargin],
+        [_thumbView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+        [_thumbView.widthAnchor constraintEqualToConstant:104],
+        [_thumbView.heightAnchor constraintEqualToConstant:58],
+
+        [_durationBadge.trailingAnchor constraintEqualToAnchor:_thumbView.trailingAnchor constant:-4],
+        [_durationBadge.bottomAnchor constraintEqualToAnchor:_thumbView.bottomAnchor constant:-4],
+        [_durationBadge.widthAnchor constraintGreaterThanOrEqualToConstant:30],
+        [_durationBadge.heightAnchor constraintEqualToConstant:16],
+
+        [_moreButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-SGRGrid],
+        [_moreButton.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+        [_moreButton.widthAnchor constraintEqualToConstant:36],
+        [_moreButton.heightAnchor constraintEqualToConstant:36],
+
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:_thumbView.trailingAnchor constant:12],
+        [_titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_moreButton.leadingAnchor constant:-4],
+        [_titleLabel.topAnchor constraintEqualToAnchor:_thumbView.topAnchor constant:2],
+
+        [_channelLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
+        [_channelLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_moreButton.leadingAnchor constant:-4],
+        [_channelLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:4],
+        [_channelLabel.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8],
+    ]];
+    return self;
+}
+
+- (void)configureWithCandidate:(SGYouTubeCandidate *)candidate onPlay:(void (^)(SGYouTubeCandidate *c))onPlay {
+    _candidate = candidate;
+    _titleLabel.text = candidate.title.length ? candidate.title : @"Untitled";
+    NSString *dur = ytSearchDurationString(candidate.durationSeconds);
+    if (dur.length) {
+        _durationBadge.text = [NSString stringWithFormat:@" %@ ", dur];
+        _durationBadge.hidden = NO;
+    } else {
+        _durationBadge.hidden = YES;
+    }
+
+    NSString *channel = candidate.channelName.length ? candidate.channelName : @"YouTube";
+    _channelLabel.text = candidate.officialChannel ? [NSString stringWithFormat:@"%@ • Official", channel] : channel;
+    ytLoadCellThumb(_thumbView, candidate.thumbnailURL, candidate.videoID);
+
+    __weak typeof(self) weakSelf = self;
+    UIAction *playNow = [UIAction actionWithTitle:@"Play Now"
+                                            image:[UIImage systemImageNamed:@"play.fill"]
+                                       identifier:nil
+                                          handler:^(__kindof UIAction *action) {
+        if (onPlay && weakSelf.candidate) onPlay(weakSelf.candidate);
+    }];
+    UIAction *playNext = [UIAction actionWithTitle:@"Play Next"
+                                             image:[UIImage systemImageNamed:@"text.insert"]
+                                        identifier:nil
+                                           handler:^(__kindof UIAction *action) {
+        if (weakSelf.candidate) [[SGYouTubeTransport shared] playNextCandidate:weakSelf.candidate];
+    }];
+    UIAction *addQueue = [UIAction actionWithTitle:@"Add to Queue"
+                                             image:[UIImage systemImageNamed:@"text.append"]
+                                        identifier:nil
+                                           handler:^(__kindof UIAction *action) {
+        if (weakSelf.candidate) [[SGYouTubeTransport shared] addCandidateToQueue:weakSelf.candidate];
+    }];
+    _moreButton.menu = [UIMenu menuWithTitle:@"" children:@[playNow, playNext, addQueue]];
+}
+
+@end
+
+@interface SGRYouTubeSearchResultsView : UIView <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, strong) UILabel *emptyLabel;
+@property (nonatomic, copy) NSArray<SGYouTubeCandidate *> *results;
+@property (nonatomic, copy) NSString *currentQuery;
+@property (nonatomic) NSUInteger generation;
+@property (nonatomic, copy) void (^onPickCandidate)(SGYouTubeCandidate *candidate);
+- (void)runSearch:(NSString *)query;
+@end
+
+@implementation SGRYouTubeSearchResultsView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.backgroundColor = UIColor.blackColor;
+
+    _tableView = [[UITableView alloc] initWithFrame:self.bounds style:UITableViewStylePlain];
+    _tableView.translatesAutoresizingMaskIntoConstraints = NO;
+    _tableView.backgroundColor = UIColor.blackColor;
+    _tableView.separatorColor = SGRHairline();
+    _tableView.separatorInset = UIEdgeInsetsMake(0, SGRSideMargin + 104 + 12, 0, SGRSideMargin);
+    _tableView.rowHeight = 76;
+    _tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    _tableView.dataSource = self;
+    _tableView.delegate = self;
+    _tableView.contentInset = UIEdgeInsetsMake(4, 0, 120, 0);
+    [_tableView registerClass:SGRYouTubeSearchCell.class forCellReuseIdentifier:@"YTCell"];
+    [self addSubview:_tableView];
+
+    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    _spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    _spinner.color = UIColor.whiteColor;
+    _spinner.hidesWhenStopped = YES;
+    [self addSubview:_spinner];
+
+    _emptyLabel = [UILabel new];
+    _emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _emptyLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    _emptyLabel.textColor = SGRSecondary();
+    _emptyLabel.textAlignment = NSTextAlignmentCenter;
+    _emptyLabel.numberOfLines = 0;
+    _emptyLabel.text = @"Search Vocaloid, J-POP, covers, or music videos";
+    [self addSubview:_emptyLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_tableView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [_tableView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_tableView.topAnchor constraintEqualToAnchor:self.topAnchor],
+        [_tableView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+
+        [_spinner.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [_spinner.centerYAnchor constraintEqualToAnchor:self.centerYAnchor constant:-40],
+
+        [_emptyLabel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [_emptyLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor constant:-40],
+        [_emptyLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor constant:32],
+        [_emptyLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-32],
+    ]];
+    return self;
+}
+
+- (void)runSearch:(NSString *)query {
+    NSString *trimmed = [query ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    _currentQuery = trimmed;
+    _generation += 1;
+    NSUInteger gen = _generation;
+
+    if (!trimmed.length) {
+        _results = @[];
+        [_tableView reloadData];
+        [_spinner stopAnimating];
+        _emptyLabel.text = @"Search Vocaloid, J-POP, covers, or music videos";
+        _emptyLabel.hidden = NO;
+        return;
+    }
+
+    _emptyLabel.hidden = YES;
+    [_spinner startAnimating];
+
+    __weak typeof(self) weakSelf = self;
+    SGYouTubeSearch(trimmed, 24, ^(NSArray<SGYouTubeCandidate *> *results, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.generation != gen) return;
+            [strongSelf.spinner stopAnimating];
+            strongSelf.results = results ?: @[];
+            [strongSelf.tableView reloadData];
+            if (strongSelf.results.count == 0) {
+                strongSelf.emptyLabel.text = error.localizedDescription.length
+                    ? error.localizedDescription
+                    : [NSString stringWithFormat:@"No YouTube results for \"%@\"", trimmed];
+                strongSelf.emptyLabel.hidden = NO;
+            } else {
+                strongSelf.emptyLabel.hidden = YES;
+            }
+        });
+    });
+}
+
+- (void)handleSelectCandidate:(SGYouTubeCandidate *)candidate {
+    if (!candidate) return;
+    if (_onPickCandidate) {
+        _onPickCandidate(candidate);
+        return;
+    }
+    [[SGYouTubeTransport shared] playCandidate:candidate];
+    SGRPresentYouTubeFullPlayer();
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)_results.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    SGRYouTubeSearchCell *cell = [tableView dequeueReusableCellWithIdentifier:@"YTCell" forIndexPath:indexPath];
+    SGYouTubeCandidate *candidate = _results[indexPath.row];
+    __weak typeof(self) weakSelf = self;
+    [cell configureWithCandidate:candidate onPlay:^(SGYouTubeCandidate *picked) {
+        [weakSelf handleSelectCandidate:picked];
+    }];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)_results.count) return;
+    [self handleSelectCandidate:_results[indexPath.row]];
+}
+
+@end
+
+#pragma mark - Standalone YouTube Search Sheet
+
+@interface SGRYouTubeSearchSheetController : UIViewController <UISearchBarDelegate>
+@property (nonatomic, strong) UISearchBar *searchBar;
+@property (nonatomic, strong) SGRYouTubeSearchResultsView *resultsView;
+@property (nonatomic, strong) dispatch_block_t pendingDebounce;
+@end
+
+@implementation SGRYouTubeSearchSheetController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.view.backgroundColor = UIColor.blackColor;
+
+    UILabel *title = [UILabel new];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+    title.textColor = UIColor.whiteColor;
+    title.text = @"YouTube Music & MVs";
+    [self.view addSubview:title];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageSymbolConfiguration *sym = [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIFontWeightBold];
+    [closeBtn setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:sym] forState:UIControlStateNormal];
+    closeBtn.tintColor = UIColor.whiteColor;
+    [closeBtn addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
+    SGRGlassInside(closeBtn, &kBrowseBtnGlassKey, 36);
+    [self.view addSubview:closeBtn];
+
+    _searchBar = [UISearchBar new];
+    _searchBar.translatesAutoresizingMaskIntoConstraints = NO;
+    _searchBar.searchBarStyle = UISearchBarStyleMinimal;
+    _searchBar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    _searchBar.placeholder = @"Search Vocaloid, J-POP, covers, MVs...";
+    _searchBar.returnKeyType = UIReturnKeySearch;
+    _searchBar.delegate = self;
+    _searchBar.tintColor = SGRAccent();
+    [self.view addSubview:_searchBar];
+
+    UIScrollView *chipsScroll = [UIScrollView new];
+    chipsScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    chipsScroll.showsHorizontalScrollIndicator = NO;
+    [self.view addSubview:chipsScroll];
+
+    UIStackView *chipsRow = [UIStackView new];
+    chipsRow.translatesAutoresizingMaskIntoConstraints = NO;
+    chipsRow.axis = UILayoutConstraintAxisHorizontal;
+    chipsRow.spacing = 8;
+    [chipsScroll addSubview:chipsRow];
+
+    NSArray<NSString *> *presets = @[@"Ado", @"YOASOBI", @"Vocaloid", @"DECO*27", @"Hatsune Miku", @"Official MV"];
+    for (NSString *tag in presets) {
+        UIButton *chip = [UIButton buttonWithType:UIButtonTypeSystem];
+        [chip setTitle:tag forState:UIControlStateNormal];
+        [chip setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        chip.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        chip.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+        chip.layer.cornerRadius = 15;
+        chip.layer.cornerCurve = kCACornerCurveContinuous;
+        chip.contentEdgeInsets = UIEdgeInsetsMake(6, 12, 6, 12);
+        [chip addTarget:self action:@selector(presetChipTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [chipsRow addArrangedSubview:chip];
+    }
+
+    _resultsView = [SGRYouTubeSearchResultsView new];
+    _resultsView.translatesAutoresizingMaskIntoConstraints = NO;
+    __weak typeof(self) weakSelf = self;
+    _resultsView.onPickCandidate = ^(SGYouTubeCandidate *candidate) {
+        [[SGYouTubeTransport shared] playCandidate:candidate];
+        [weakSelf dismissViewControllerAnimated:YES completion:^{
+            SGRPresentYouTubeFullPlayer();
+        }];
+    };
+    [self.view addSubview:_resultsView];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [title.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [title.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:SGRSideMargin],
+
+        [closeBtn.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [closeBtn.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-SGRSideMargin],
+        [closeBtn.widthAnchor constraintEqualToConstant:36],
+        [closeBtn.heightAnchor constraintEqualToConstant:36],
+
+        [_searchBar.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:8],
+        [_searchBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:8],
+        [_searchBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-8],
+
+        [chipsScroll.topAnchor constraintEqualToAnchor:_searchBar.bottomAnchor constant:4],
+        [chipsScroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [chipsScroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [chipsScroll.heightAnchor constraintEqualToConstant:34],
+
+        [chipsRow.leadingAnchor constraintEqualToAnchor:chipsScroll.contentLayoutGuide.leadingAnchor constant:SGRSideMargin],
+        [chipsRow.trailingAnchor constraintEqualToAnchor:chipsScroll.contentLayoutGuide.trailingAnchor constant:-SGRSideMargin],
+        [chipsRow.topAnchor constraintEqualToAnchor:chipsScroll.contentLayoutGuide.topAnchor],
+        [chipsRow.bottomAnchor constraintEqualToAnchor:chipsScroll.contentLayoutGuide.bottomAnchor],
+        [chipsRow.heightAnchor constraintEqualToAnchor:chipsScroll.frameLayoutGuide.heightAnchor],
+
+        [_resultsView.topAnchor constraintEqualToAnchor:chipsScroll.bottomAnchor constant:8],
+        [_resultsView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_resultsView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_resultsView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!_searchBar.text.length) {
+        [_searchBar becomeFirstResponder];
+    }
+}
+
+- (void)closeTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)presetChipTapped:(UIButton *)sender {
+    NSString *tag = [sender titleForState:UIControlStateNormal];
+    if (!tag.length) return;
+    _searchBar.text = tag;
+    [_searchBar resignFirstResponder];
+    [_resultsView runSearch:tag];
+}
+
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+    if (_pendingDebounce) {
+        dispatch_block_cancel(_pendingDebounce);
+        _pendingDebounce = nil;
+    }
+    NSString *query = [searchText copy];
+    __weak typeof(self) weakSelf = self;
+    dispatch_block_t block = dispatch_block_create(0, ^{
+        [weakSelf.resultsView runSearch:query];
+    });
+    _pendingDebounce = block;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.38 * NSEC_PER_SEC)), dispatch_get_main_queue(), block);
+}
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+    if (_pendingDebounce) {
+        dispatch_block_cancel(_pendingDebounce);
+        _pendingDebounce = nil;
+    }
+    [searchBar resignFirstResponder];
+    [_resultsView runSearch:searchBar.text];
+}
+
+@end
+
+void SGRPresentYouTubeSearch(UIViewController *presenter) {
+    UIViewController *host = presenter ?: SGTopController();
+    if (!host) return;
+    SGRYouTubeSearchSheetController *vc = [SGRYouTubeSearchSheetController new];
+    vc.modalPresentationStyle = UIModalPresentationPageSheet;
+    UISheetPresentationController *sheet = vc.sheetPresentationController;
+    if (sheet) {
+        sheet.detents = @[UISheetPresentationControllerDetent.largeDetent, UISheetPresentationControllerDetent.mediumDetent];
+        sheet.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierLarge;
+        sheet.prefersGrabberVisible = YES;
+        sheet.preferredCornerRadius = 28;
+    }
+    SGPresentDark(vc);
+}
+
+#pragma mark - Browse Page Header Entry (Search Tab)
+
+static void ytBrowseButtonTapped(UIButton *sender) {
+    UIViewController *presenter = nil;
+    for (UIResponder *r = sender; r; r = r.nextResponder) {
+        if ([r isKindOfClass:UIViewController.class]) {
+            presenter = (UIViewController *)r;
+            break;
+        }
+    }
+    SGRPresentYouTubeSearch(presenter);
+}
+
+@interface SGRYTBrowseTapProxy : NSObject
+@end
+@implementation SGRYTBrowseTapProxy
++ (instancetype)shared {
+    static SGRYTBrowseTapProxy *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [SGRYTBrowseTapProxy new]; });
+    return s;
+}
+- (void)handleTap:(UIButton *)sender {
+    ytBrowseButtonTapped(sender);
+}
+@end
+
+static void layoutBrowseSearchButton(UIView *root) {
+    if (!root) return;
+    UIView *row = SGRFindByIdentifier(root, @"SearchToolBar.Header", &kBrowseRowKey);
+    if (!row || row.bounds.size.width < 120) return;
+
+    UIButton *btn = objc_getAssociatedObject(row, &kBrowseBtnKey);
+    if (!SGEnabled(SGKeyYouTubeEnabled)) {
+        if (btn) btn.hidden = YES;
+        return;
+    }
+
+    if (!btn) {
+        btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIImageSymbolConfiguration *sym = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIFontWeightSemibold];
+        [btn setImage:[UIImage systemImageNamed:@"play.rectangle.fill" withConfiguration:sym] forState:UIControlStateNormal];
+        btn.tintColor = UIColor.whiteColor;
+        btn.accessibilityLabel = @"Search YouTube";
+        [btn addTarget:[SGRYTBrowseTapProxy shared] action:@selector(handleTap:) forControlEvents:UIControlEventTouchUpInside];
+        // Add as a regular subview (never arrangedSubview) so SearchPage.x does not vanish it.
+        [row addSubview:btn];
+        objc_setAssociatedObject(row, &kBrowseBtnKey, btn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    btn.hidden = NO;
+
+    __block UIView *avatar = nil;
+    SGForEachView(row, ^(UIView *v) {
+        if (avatar) return;
+        if ([NSStringFromClass(v.class) containsString:@"AdaptiveFaceContainer"] && v.bounds.size.width > 10) {
+            avatar = v;
+        }
+    });
+
+    CGFloat side = SGRGlassCircleSize; // 44
+    CGFloat rightEdge = avatar ? CGRectGetMinX(avatar.frame) - 8 : row.bounds.size.width;
+    CGRect target = CGRectMake(MAX(0, rightEdge - side), round(CGRectGetMidY(row.bounds) - side / 2.0), side, side);
+    if (!CGRectEqualToRect(btn.frame, target)) {
+        btn.frame = target;
+    }
+    SGRGlassInside(btn, &kBrowseBtnGlassKey, side);
+    [row bringSubviewToFront:btn];
+}
+
+%hook _TtC21Browse_BrowsePageImpl24BrowsePageViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    layoutBrowseSearchButton(((UIViewController *)self).viewIfLoaded);
+}
+%end
+
+#pragma mark - Unified Spotify | YouTube Toggle in Search Results Header
+
+@interface SGRHeaderUnifiedState : NSObject
+@property (nonatomic, weak) UIViewController *headerVC;
+@property (nonatomic, strong) UIVisualEffectView *pillGlass;
+@property (nonatomic, strong) UIButton *spotifyTab;
+@property (nonatomic, strong) UIButton *youtubeTab;
+@property (nonatomic, strong) SGRYouTubeSearchResultsView *resultsView;
+@property (nonatomic) BOOL youtubeMode;
+@property (nonatomic, copy) NSString *lastSearchedQuery;
+@property (nonatomic, strong) id textObserver;
+@property (nonatomic, strong) dispatch_block_t debounceBlock;
+@end
+
+static NSString *ytExtractQueryFromHeader(UIView *headerView) {
+    if (!headerView) return @"";
+    __block NSString *found = nil;
+    SGForEachView(headerView, ^(UIView *v) {
+        if (found) return;
+        if ([v isKindOfClass:UITextField.class]) {
+            NSString *t = ((UITextField *)v).text;
+            if (t.length) found = t;
+        } else if ([v isKindOfClass:UITextView.class]) {
+            NSString *t = ((UITextView *)v).text;
+            if (t.length) found = t;
+        }
+    });
+    return found ?: @"";
+}
+
+@implementation SGRHeaderUnifiedState
+
+- (void)dealloc {
+    if (_textObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:_textObserver];
+    }
+    id obs2 = objc_getAssociatedObject(self, &kObs2Key);
+    if (obs2) {
+        [NSNotificationCenter.defaultCenter removeObserver:obs2];
+    }
+    if (_debounceBlock) {
+        dispatch_block_cancel(_debounceBlock);
+    }
+}
+
+- (void)updateSelectionUI {
+    UIColor *activeBg = [UIColor colorWithWhite:1.0 alpha:0.20];
+    _spotifyTab.backgroundColor = _youtubeMode ? UIColor.clearColor : activeBg;
+    _youtubeTab.backgroundColor = _youtubeMode ? activeBg : UIColor.clearColor;
+    [_spotifyTab setTitleColor:_youtubeMode ? SGRSecondary() : UIColor.whiteColor forState:UIControlStateNormal];
+    [_youtubeTab setTitleColor:_youtubeMode ? UIColor.whiteColor : SGRSecondary() forState:UIControlStateNormal];
+}
+
+- (void)spotifyTapped {
+    if (!_youtubeMode) return;
+    _youtubeMode = NO;
+    [self updateSelectionUI];
+    SGRAnimate(SGRMotionRespond, ^{
+        self.resultsView.alpha = 0.0;
+    }, ^(BOOL finished) {
+        if (!self.youtubeMode) self.resultsView.hidden = YES;
+    });
+}
+
+- (void)youtubeTapped {
+    if (!_youtubeMode) {
+        _youtubeMode = YES;
+        [self updateSelectionUI];
+        _resultsView.hidden = NO;
+        _resultsView.alpha = 0.0;
+        SGRAnimate(SGRMotionRespond, ^{
+            self.resultsView.alpha = 1.0;
+        }, nil);
+    }
+    [self triggerSearchImmediate:YES];
+}
+
+- (void)triggerSearchImmediate:(BOOL)immediate {
+    NSString *q = ytExtractQueryFromHeader(_headerVC.viewIfLoaded);
+    if (_debounceBlock) {
+        dispatch_block_cancel(_debounceBlock);
+        _debounceBlock = nil;
+    }
+    if (!immediate) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_block_t block = dispatch_block_create(0, ^{
+            typeof(self) s = weakSelf;
+            if (!s || !s.youtubeMode) return;
+            NSString *live = ytExtractQueryFromHeader(s.headerVC.viewIfLoaded);
+            if (![live isEqualToString:s.lastSearchedQuery] || !live.length) {
+                s.lastSearchedQuery = live;
+                [s.resultsView runSearch:live];
+            }
+        });
+        _debounceBlock = block;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.38 * NSEC_PER_SEC)), dispatch_get_main_queue(), block);
+        return;
+    }
+    if (![q isEqualToString:_lastSearchedQuery] || _resultsView.results.count == 0) {
+        _lastSearchedQuery = q;
+        [_resultsView runSearch:q];
+    }
+}
+
+@end
+
+static void layoutUnifiedHeader(UIViewController *headerVC) {
+    UIView *headerView = headerVC.viewIfLoaded;
+    UIView *hostView = headerVC.parentViewController.viewIfLoaded;
+    if (!headerView || !hostView || !headerView.window) return;
+
+    SGRHeaderUnifiedState *state = objc_getAssociatedObject(headerVC, &kHeaderStateKey);
+    if (!SGEnabled(SGKeyYouTubeEnabled)) {
+        if (state) {
+            state.pillGlass.hidden = YES;
+            state.resultsView.hidden = YES;
+            state.youtubeMode = NO;
+        }
+        return;
+    }
+
+    if (!state) {
+        state = [SGRHeaderUnifiedState new];
+        state.headerVC = headerVC;
+
+        UIVisualEffectView *pill = [[UIVisualEffectView alloc] initWithEffect:SGGlassEffect()];
+        pill.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        pill.layer.cornerRadius = 17;
+        pill.layer.cornerCurve = kCACornerCurveContinuous;
+        pill.layer.masksToBounds = YES;
+        state.pillGlass = pill;
+
+        UIButton *spBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [spBtn setTitle:@"Spotify" forState:UIControlStateNormal];
+        spBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        spBtn.layer.cornerRadius = 14;
+        spBtn.layer.cornerCurve = kCACornerCurveContinuous;
+        [spBtn addTarget:state action:@selector(spotifyTapped) forControlEvents:UIControlEventTouchUpInside];
+        state.spotifyTab = spBtn;
+
+        UIButton *ytBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [ytBtn setTitle:@"YouTube" forState:UIControlStateNormal];
+        ytBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        ytBtn.layer.cornerRadius = 14;
+        ytBtn.layer.cornerCurve = kCACornerCurveContinuous;
+        [ytBtn addTarget:state action:@selector(youtubeTapped) forControlEvents:UIControlEventTouchUpInside];
+        state.youtubeTab = ytBtn;
+
+        [pill.contentView addSubview:spBtn];
+        [pill.contentView addSubview:ytBtn];
+        [hostView addSubview:pill];
+
+        SGRYouTubeSearchResultsView *results = [SGRYouTubeSearchResultsView new];
+        results.hidden = YES;
+        results.alpha = 0.0;
+        results.onPickCandidate = ^(SGYouTubeCandidate *candidate) {
+            [[SGYouTubeTransport shared] playCandidate:candidate];
+            SGRPresentYouTubeFullPlayer();
+        };
+        state.resultsView = results;
+        [hostView addSubview:results];
+
+        [state updateSelectionUI];
+
+        __weak SGRHeaderUnifiedState *weakState = state;
+        void (^textChanged)(NSNotification *) = ^(NSNotification *note) {
+            UIView *inputView = [note.object isKindOfClass:UIView.class] ? (UIView *)note.object : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                SGRHeaderUnifiedState *s = weakState;
+                if (!s || !s.youtubeMode) return;
+                UIView *hv = s.headerVC.viewIfLoaded;
+                if (hv && inputView && !SGIsInside(inputView, hv)) return;
+                [s triggerSearchImmediate:NO];
+            });
+        };
+        id obs1 = [NSNotificationCenter.defaultCenter addObserverForName:UITextFieldTextDidChangeNotification object:nil queue:nil usingBlock:textChanged];
+        id obs2 = [NSNotificationCenter.defaultCenter addObserverForName:UITextViewTextDidChangeNotification object:nil queue:nil usingBlock:textChanged];
+        state.textObserver = obs1;
+        objc_setAssociatedObject(state, &kObs2Key, obs2, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        objc_setAssociatedObject(headerVC, &kHeaderStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    state.pillGlass.hidden = NO;
+    CGRect headerFrame = [headerView.superview convertRect:headerView.frame toView:hostView];
+    CGFloat pillW = 200;
+    CGFloat pillH = 34;
+    CGFloat pillY = CGRectGetMaxY(headerFrame) + 6;
+    CGRect pillFrame = CGRectMake(round((hostView.bounds.size.width - pillW) / 2.0), pillY, pillW, pillH);
+    if (!CGRectEqualToRect(state.pillGlass.frame, pillFrame)) {
+        state.pillGlass.frame = pillFrame;
+        state.spotifyTab.frame = CGRectMake(3, 3, (pillW - 8) / 2.0, pillH - 6);
+        state.youtubeTab.frame = CGRectMake(CGRectGetMaxX(state.spotifyTab.frame) + 2, 3, (pillW - 8) / 2.0, pillH - 6);
+    }
+
+    CGFloat resY = CGRectGetMaxY(pillFrame) + 8;
+    CGRect resFrame = CGRectMake(0, resY, hostView.bounds.size.width, MAX(0, hostView.bounds.size.height - resY));
+    if (!CGRectEqualToRect(state.resultsView.frame, resFrame)) {
+        state.resultsView.frame = resFrame;
+    }
+
+    [hostView bringSubviewToFront:state.resultsView];
+    [hostView bringSubviewToFront:state.pillGlass];
+}
+
+%hook _TtC18Search_FeatureImpl20HeaderViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    layoutUnifiedHeader((UIViewController *)self);
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    %orig;
+    SGRHeaderUnifiedState *state = objc_getAssociatedObject(self, &kHeaderStateKey);
+    if (state.debounceBlock) {
+        dispatch_block_cancel(state.debounceBlock);
+        state.debounceBlock = nil;
+    }
+}
+%end
+
+%ctor {
+    if (!SGRedesignedUI()) return;
+    SGYouTubeRegisterOpenSearchHandler(^(UIViewController *presenter) {
+        SGRPresentYouTubeSearch(presenter);
+    });
+    %init;
+}
