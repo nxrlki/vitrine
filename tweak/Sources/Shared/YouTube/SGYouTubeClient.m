@@ -612,9 +612,16 @@ static SGYouTubeResolvedVideo *buildResolvedFromInnerTube(NSString *videoID, NSD
 
         NSInteger itag = [f[@"itag"] respondsToSelector:@selector(integerValue)] ? [f[@"itag"] integerValue] : 0;
         NSInteger bitrate = [f[@"bitrate"] respondsToSelector:@selector(integerValue)] ? [f[@"bitrate"] integerValue] : 0;
+        NSInteger width = [f[@"width"] respondsToSelector:@selector(integerValue)] ? [f[@"width"] integerValue] : 0;
         NSInteger height = [f[@"height"] respondsToSelector:@selector(integerValue)] ? [f[@"height"] integerValue] : 0;
         NSInteger fps = [f[@"fps"] respondsToSelector:@selector(integerValue)] ? [f[@"fps"] integerValue] : 30;
         int64_t contentLen = [f[@"contentLength"] respondsToSelector:@selector(longLongValue)] ? [f[@"contentLength"] longLongValue] : 0;
+        NSDictionary *initRange = [f[@"initRange"] isKindOfClass:NSDictionary.class] ? f[@"initRange"] : nil;
+        NSDictionary *indexRange = [f[@"indexRange"] isKindOfClass:NSDictionary.class] ? f[@"indexRange"] : nil;
+        int64_t initS = [initRange[@"start"] respondsToSelector:@selector(longLongValue)] ? [initRange[@"start"] longLongValue] : 0;
+        int64_t initE = [initRange[@"end"] respondsToSelector:@selector(longLongValue)] ? [initRange[@"end"] longLongValue] : 0;
+        int64_t idxS = [indexRange[@"start"] respondsToSelector:@selector(longLongValue)] ? [indexRange[@"start"] longLongValue] : 0;
+        int64_t idxE = [indexRange[@"end"] respondsToSelector:@selector(longLongValue)] ? [indexRange[@"end"] longLongValue] : 0;
 
         if ([mime.lowercaseString hasPrefix:@"audio/mp4"]) {
             SGYouTubeStreamVariant *v = [SGYouTubeStreamVariant new];
@@ -625,6 +632,10 @@ static SGYouTubeResolvedVideo *buildResolvedFromInnerTube(NSString *videoID, NSD
             v.url = url;
             v.audioOnly = YES;
             v.contentLength = contentLen;
+            v.initRangeStart = initS;
+            v.initRangeEnd = initE;
+            v.indexRangeStart = idxS;
+            v.indexRangeEnd = idxE;
             if (!bestAudio || v.bitrate > bestAudio.bitrate) bestAudio = v;
             if (!lowAudio || (v.bitrate > 0 && v.bitrate < lowAudio.bitrate)) lowAudio = v;
         } else if (height >= 360 && isHardwareFriendlyVideoMime(mime)) {
@@ -633,6 +644,7 @@ static SGYouTubeResolvedVideo *buildResolvedFromInnerTube(NSString *videoID, NSD
 
             SGYouTubeStreamVariant *v = [SGYouTubeStreamVariant new];
             v.itag = itag;
+            v.width = width;
             v.height = height;
             v.fps = fps;
             v.bitrate = bitrate;
@@ -641,9 +653,20 @@ static SGYouTubeResolvedVideo *buildResolvedFromInnerTube(NSString *videoID, NSD
             v.url = url;
             v.muxed = ![streaming[@"adaptiveFormats"] containsObject:f];
             v.contentLength = contentLen;
+            v.initRangeStart = initS;
+            v.initRangeEnd = initE;
+            v.indexRangeStart = idxS;
+            v.indexRangeEnd = idxE;
 
             SGYouTubeStreamVariant *prev = bestByHeight[@(height)];
-            BOOL replace = !prev || (v.fps > prev.fps) || (v.fps == prev.fps && v.bitrate > prev.bitrate);
+            BOOL vAvc = [v.codecs hasPrefix:@"avc1"];
+            BOOL pAvc = [prev.codecs hasPrefix:@"avc1"];
+            BOOL replace = !prev;
+            if (!replace && height <= 1080 && vAvc != pAvc) {
+                replace = vAvc;
+            } else if (!replace) {
+                replace = (v.fps > prev.fps) || (v.fps == prev.fps && v.bitrate > prev.bitrate);
+            }
             if (replace) bestByHeight[@(height)] = v;
         }
     }
@@ -666,8 +689,25 @@ static SGYouTubeResolvedVideo *buildResolvedFromInnerTube(NSString *videoID, NSD
     res.thumbnailURL = bestThumbnailIn([root valueForKeyPath:@"videoDetails.thumbnail"])
         ?: [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", videoID]];
 
-    id loudnessObj = [root valueForKeyPath:@"playerConfig.audioConfig.loudnessDb"];
-    res.loudnessDB = [loudnessObj respondsToSelector:@selector(doubleValue)] ? [loudnessObj doubleValue] : NAN;
+    NSDictionary *ac = [root valueForKeyPath:@"playerConfig.audioConfig"];
+    if ([ac isKindOfClass:NSDictionary.class]) {
+        id absLkfs = ac[@"trackAbsoluteLoudnessLkfs"];
+        id tgtLkfs = ac[@"loudnessTargetLkfs"];
+        id ldb = ac[@"loudnessDb"];
+        id pLdb = ac[@"perceptualLoudnessDb"];
+        if ([absLkfs respondsToSelector:@selector(doubleValue)] && [tgtLkfs respondsToSelector:@selector(doubleValue)]) {
+            res.loudnessDB = [absLkfs doubleValue] - [tgtLkfs doubleValue];
+        } else if ([ldb respondsToSelector:@selector(doubleValue)]) {
+            res.loudnessDB = [ldb doubleValue];
+        } else if ([pLdb respondsToSelector:@selector(doubleValue)]) {
+            double p = [pLdb doubleValue];
+            res.loudnessDB = (p < 0.0) ? (p + 14.0) : p;
+        } else {
+            res.loudnessDB = NAN;
+        }
+    } else {
+        res.loudnessDB = NAN;
+    }
     res.hlsURL = hlsURL;
     res.videoVariants = sortedVideos;
     res.audioStream = bestAudio;
@@ -777,6 +817,21 @@ static SGYouTubeResolvedVideo *buildResolvedFromCustomJSON(NSString *videoID, NS
 static void tryInnerTubeProfiles(NSString *videoID, NSUInteger index, void (^done)(SGYouTubeResolvedVideo *res, NSError *err)) {
     NSArray<NSDictionary *> *profiles = @[
         @{
+            @"label": @"InnerTube IOS",
+            @"idHeader": @"5",
+            @"ua": @"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            @"client": @{
+                @"clientName": @"IOS",
+                @"clientVersion": @"20.10.4",
+                @"deviceMake": @"Apple",
+                @"deviceModel": @"iPhone16,2",
+                @"osName": @"iPhone",
+                @"osVersion": @"18.3.2.22D82",
+                @"hl": @"en",
+                @"gl": @"US",
+            },
+        },
+        @{
             @"label": @"InnerTube ANDROID_VR",
             @"idHeader": @"28",
             @"ua": @"com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
@@ -788,21 +843,6 @@ static void tryInnerTubeProfiles(NSString *videoID, NSUInteger index, void (^don
                 @"deviceModel": @"Quest 3",
                 @"osName": @"Android",
                 @"osVersion": @"12L",
-                @"hl": @"en",
-                @"gl": @"US",
-            },
-        },
-        @{
-            @"label": @"InnerTube IOS",
-            @"idHeader": @"5",
-            @"ua": @"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-            @"client": @{
-                @"clientName": @"IOS",
-                @"clientVersion": @"20.10.4",
-                @"deviceMake": @"Apple",
-                @"deviceModel": @"iPhone16,2",
-                @"osName": @"iPhone",
-                @"osVersion": @"18.3.2.22D82",
                 @"hl": @"en",
                 @"gl": @"US",
             },

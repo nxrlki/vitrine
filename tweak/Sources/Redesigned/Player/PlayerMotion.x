@@ -538,17 +538,17 @@ static void setCoverShown(BOOL shown, BOOL animated) {
 
 void SGRPlayerMotionFieldLaidOut(void) {
     layOut();
-    setCoverShown(sg_motion == nil, NO);
+    setCoverShown(sg_motion == nil && !sg_mvShowing, NO);
 }
 
 // A clip that came in before the player opened finds no cover to hide at the field's first pass, the covers
 // laying out after it (issue #19: the cover over the clip after a relaunch), so each cover's layout asks too.
 void SGRPlayerMotionCoverLaidOut(void) {
-    setCoverShown(sg_motion == nil, NO);
+    setCoverShown(sg_motion == nil && !sg_mvShowing, NO);
 }
 
 BOOL SGRPlayerMotionShowing(void) {
-    return sg_motion != nil;
+    return sg_motion != nil || sg_mvShowing;
 }
 
 static UIView *previewOf(NSURL *file, UIImage *poster) {
@@ -649,7 +649,7 @@ static void clear(BOOL animated) {
     cover(NO);
     holdField();
     animated = animated && seen(old);
-    setCoverShown(YES, animated);
+    setCoverShown(!sg_mvShowing, animated);
     if (animated) [old disappear:^{ [old removeFromSuperview]; }];
     else [old removeFromSuperview];
 }
@@ -692,11 +692,16 @@ void SGRPlayerMotionSetMVShowing(BOOL showing) {
     if (sg_mvShowing == showing) return;
     sg_mvShowing = showing;
     holdField();
+    BOOL animateMask = SGRPlayerCoverList().window != nil &&
+                       UIApplication.sharedApplication.applicationState == UIApplicationStateActive &&
+                       !SGRPlayerLyricsOpen();
     if (showing) {
         sg_begun++;
         if (sg_motion) clear(YES);
-    } else if (sg_follower) {
-        [sg_follower restart];
+        else setCoverShown(NO, animateMask);
+    } else {
+        setCoverShown(sg_motion == nil, animateMask);
+        if (sg_follower) [sg_follower restart];
     }
 }
 

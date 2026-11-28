@@ -15,6 +15,8 @@ static __weak UIView *sg_npvHost;
 static SGRVideoSurfaceView *sg_surfaceView;
 static UIButton *sg_togglePill;
 static BOOL sg_overlayInstalled;
+static BOOL sg_surfaceShown;
+static BOOL sg_pillShown;
 
 #pragma mark - Manual YouTube MV Picker Sheet
 
@@ -315,6 +317,13 @@ static void ensureOverlayViews(void) {
         sg_togglePill.bounds = CGRectMake(0, 0, sz.width, sz.height);
         SGRGlassCapsuleInside(sg_togglePill, kToggleGlassKey, sz, NO);
         [sg_togglePill addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            SGRAnimate(SGRMotionPress, ^{ sg_togglePill.transform = CGAffineTransformMakeScale(0.94, 0.94); }, nil);
+        }] forControlEvents:UIControlEventTouchDown];
+        [sg_togglePill addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            SGRAnimate(SGRMotionPress, ^{ sg_togglePill.transform = CGAffineTransformIdentity; }, nil);
+        }] forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+        [sg_togglePill addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            SGRAnimate(SGRMotionPress, ^{ sg_togglePill.transform = CGAffineTransformIdentity; }, nil);
             SGMVSyncController *sync = [SGMVSyncController shared];
             if (sync.currentTrackMatch) {
                 [sync startForCurrentTrackWithMatch:sync.currentTrackMatch];
@@ -326,6 +335,8 @@ static void ensureOverlayViews(void) {
 
     if (!sg_surfaceView) {
         sg_surfaceView = [[SGRVideoSurfaceView alloc] initWithFrame:CGRectZero];
+        sg_surfaceView.hidden = YES;
+        sg_surfaceView.alpha = 0.0;
         sg_surfaceView.onClose = ^{
             [[SGMVSyncController shared] stopRestoringSpotify:YES];
         };
@@ -335,64 +346,181 @@ static void ensureOverlayViews(void) {
     }
 }
 
-static void layoutMVOverlay(void) {
+static CGRect artworkColumnIn(UIView *host) {
+    CGRect area = SGRPlayerArtworkAreaIn(host);
+    if (CGRectIsEmpty(area) || area.size.width < 120) return CGRectNull;
+    CGRect cover = SGRPlayerCoverFrameIn(host);
+    CGFloat scale = SGRPlayerCoverScale();
+    CGFloat unscaledW = (!CGRectIsNull(cover) && cover.size.width > 100 && scale > 0.1)
+        ? round(cover.size.width / scale)
+        : (area.size.width - 48.0);
+    CGFloat sideInset = MAX(SGRSideMargin, MIN(40.0, round((area.size.width - unscaledW) * 0.5)));
+    return CGRectInset(area, sideInset, 0);
+}
+
+static void updateMVOverlay(BOOL animated) {
     UIView *host = sg_npvHost;
     SGMVSyncController *sync = [SGMVSyncController shared];
-    if (!host || !host.window || !SGEnabled(SGKeyYouTubeEnabled)) {
-        [sg_surfaceView removeFromSuperview];
-        [sg_togglePill removeFromSuperview];
+    BOOL enabled = host && host.window && SGEnabled(SGKeyYouTubeEnabled);
+    if (!enabled) {
+        sg_surfaceShown = NO;
+        sg_pillShown = NO;
         sync.surfaceVisible = NO;
         SGRPlayerMotionSetMVShowing(NO);
-        UIView *cover = SGRPlayerCoverList();
-        if (cover && cover.alpha < 1.0) cover.alpha = 1.0;
+        if (sg_surfaceView) {
+            sg_surfaceView.hidden = YES;
+            sg_surfaceView.alpha = 0.0;
+            sg_surfaceView.transform = CGAffineTransformIdentity;
+            [sg_surfaceView removeFromSuperview];
+        }
+        if (sg_togglePill) {
+            sg_togglePill.hidden = YES;
+            sg_togglePill.alpha = 0.0;
+            sg_togglePill.transform = CGAffineTransformIdentity;
+            [sg_togglePill removeFromSuperview];
+        }
         return;
     }
 
     ensureOverlayViews();
-    CGRect art = SGRPlayerArtworkAreaIn(host);
+    CGRect col = artworkColumnIn(host);
     BOOL lyricsOpen = SGRPlayerLyricsOpen();
-    if (CGRectIsEmpty(art) || art.size.width < 120) {
-        sg_togglePill.hidden = YES;
-        sg_surfaceView.hidden = YES;
+    BOOL mvActive = sync.active;
+    SGRPlayerMotionSetMVShowing(mvActive);
+
+    if (CGRectIsNull(col) || col.size.width < 120) {
+        sg_surfaceShown = NO;
+        sg_pillShown = NO;
         sync.surfaceVisible = NO;
-        SGRPlayerMotionSetMVShowing(NO);
+        sg_surfaceView.hidden = YES;
+        sg_togglePill.hidden = YES;
         return;
     }
 
-    if (sync.active && !lyricsOpen) {
+    BOOL wantSurface = mvActive && !lyricsOpen;
+    BOOL wantPill = !mvActive && !lyricsOpen && sync.currentTrackMatch != nil;
+    sync.surfaceVisible = wantSurface;
+
+    // Position surface using bounds + center so ongoing scale transforms stay intact.
+    if (wantSurface || sg_surfaceShown) {
         if (sg_surfaceView.superview != host) [host addSubview:sg_surfaceView];
-        sg_surfaceView.hidden = NO;
-        sg_surfaceView.frame = art;
-        [sg_surfaceView refreshState];
-        [host bringSubviewToFront:sg_surfaceView];
-
-        sg_togglePill.hidden = YES;
-        sync.surfaceVisible = YES;
-        SGRPlayerMotionSetMVShowing(YES);
-
-        UIView *cover = SGRPlayerCoverList();
-        if (cover) cover.alpha = 0.0;
-    } else {
-        [sg_surfaceView removeFromSuperview];
-        sync.surfaceVisible = NO;
-        SGRPlayerMotionSetMVShowing(NO);
-
-        UIView *cover = SGRPlayerCoverList();
-        if (cover && cover.alpha < 1.0) cover.alpha = 1.0;
-
-        BOOL showPill = (!lyricsOpen && !sync.active && sync.currentTrackMatch != nil);
-        if (showPill) {
-            if (sg_togglePill.superview != host) [host addSubview:sg_togglePill];
-            CGSize sz = sg_togglePill.bounds.size;
-            sg_togglePill.frame = CGRectMake(CGRectGetMaxX(art) - sz.width - 10,
-                                             CGRectGetMinY(art) + 10,
-                                             sz.width, sz.height);
-            sg_togglePill.hidden = NO;
-            [host bringSubviewToFront:sg_togglePill];
-        } else {
-            sg_togglePill.hidden = YES;
+        CGRect curB = sg_surfaceView.bounds;
+        CGPoint curC = sg_surfaceView.center;
+        CGPoint targetC = CGPointMake(CGRectGetMidX(col), CGRectGetMidY(col));
+        if (fabs(curB.size.width - col.size.width) > 0.5 || fabs(curB.size.height - col.size.height) > 0.5) {
+            sg_surfaceView.bounds = CGRectMake(0, 0, col.size.width, col.size.height);
+        }
+        if (fabs(curC.x - targetC.x) > 0.5 || fabs(curC.y - targetC.y) > 0.5) {
+            sg_surfaceView.center = targetC;
+        }
+        if (wantSurface) {
+            [sg_surfaceView refreshState];
+            [host bringSubviewToFront:sg_surfaceView];
         }
     }
+
+    // Position Video toggle pill at the bottom-trailing corner of the cover square via center.
+    CGRect cover = SGRPlayerCoverFrameIn(host);
+    CGRect pillSquare = (!CGRectIsNull(cover) && cover.size.width > 100)
+        ? cover
+        : CGRectMake(col.origin.x, col.origin.y + floor((col.size.height - col.size.width) * 0.5), col.size.width, col.size.width);
+    CGSize pillSz = sg_togglePill.bounds.size;
+    if (wantPill || sg_pillShown) {
+        if (sg_togglePill.superview != host) [host addSubview:sg_togglePill];
+        CGPoint targetPC = CGPointMake(CGRectGetMaxX(pillSquare) - pillSz.width * 0.5 - 12.0,
+                                       CGRectGetMaxY(pillSquare) - pillSz.height * 0.5 - 12.0);
+        if (fabs(sg_togglePill.center.x - targetPC.x) > 0.5 || fabs(sg_togglePill.center.y - targetPC.y) > 0.5) {
+            sg_togglePill.center = targetPC;
+        }
+        if (wantPill) [host bringSubviewToFront:sg_togglePill];
+    }
+
+    if (wantSurface != sg_surfaceShown) {
+        sg_surfaceShown = wantSurface;
+        CGAffineTransform fromScale = SGRReduceMotion() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.92, 0.92);
+        CGAffineTransform exitScale = SGRReduceMotion() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.94, 0.94);
+        if (wantSurface) {
+            if (sg_surfaceView.hidden) {
+                sg_surfaceView.hidden = NO;
+                sg_surfaceView.alpha = 0.0;
+                sg_surfaceView.transform = fromScale;
+            }
+            if (animated && host.window) {
+                [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0
+                                    options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                                 animations:^{
+                    sg_surfaceView.alpha = 1.0;
+                    sg_surfaceView.transform = CGAffineTransformIdentity;
+                } completion:nil];
+            } else {
+                sg_surfaceView.alpha = 1.0;
+                sg_surfaceView.transform = CGAffineTransformIdentity;
+            }
+        } else {
+            if (animated && host.window) {
+                [UIView animateWithDuration:0.22 delay:0
+                                    options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                                 animations:^{
+                    sg_surfaceView.alpha = 0.0;
+                    sg_surfaceView.transform = exitScale;
+                } completion:^(BOOL finished) {
+                    if (!sg_surfaceShown) {
+                        sg_surfaceView.hidden = YES;
+                        sg_surfaceView.transform = CGAffineTransformIdentity;
+                    }
+                }];
+            } else {
+                sg_surfaceView.alpha = 0.0;
+                sg_surfaceView.transform = CGAffineTransformIdentity;
+                sg_surfaceView.hidden = YES;
+            }
+        }
+    }
+
+    if (wantPill != sg_pillShown) {
+        sg_pillShown = wantPill;
+        CGAffineTransform pillFrom = SGRReduceMotion() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.92, 0.92);
+        if (wantPill) {
+            if (sg_togglePill.hidden) {
+                sg_togglePill.hidden = NO;
+                sg_togglePill.alpha = 0.0;
+                sg_togglePill.transform = pillFrom;
+            }
+            if (animated && host.window) {
+                [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0
+                                    options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                                 animations:^{
+                    sg_togglePill.alpha = 1.0;
+                    sg_togglePill.transform = CGAffineTransformIdentity;
+                } completion:nil];
+            } else {
+                sg_togglePill.alpha = 1.0;
+                sg_togglePill.transform = CGAffineTransformIdentity;
+            }
+        } else {
+            if (animated && host.window) {
+                [UIView animateWithDuration:0.16 delay:0
+                                    options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                                 animations:^{
+                    sg_togglePill.alpha = 0.0;
+                    sg_togglePill.transform = pillFrom;
+                } completion:^(BOOL finished) {
+                    if (!sg_pillShown) {
+                        sg_togglePill.hidden = YES;
+                        sg_togglePill.transform = CGAffineTransformIdentity;
+                    }
+                }];
+            } else {
+                sg_togglePill.alpha = 0.0;
+                sg_togglePill.transform = CGAffineTransformIdentity;
+                sg_togglePill.hidden = YES;
+            }
+        }
+    }
+}
+
+void SGRYouTubePlayerLyricsChanged(void) {
+    if (sg_npvHost) updateMVOverlay(sg_npvHost.window != nil);
 }
 
 %hook _TtC19NowPlaying_ViewImpl24NowPlayingViewController
@@ -400,15 +528,14 @@ static void layoutMVOverlay(void) {
 - (void)viewDidLayoutSubviews {
     %orig;
     sg_npvHost = ((UIViewController *)self).view;
-    layoutMVOverlay();
+    updateMVOverlay(NO);
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     %orig;
-    [SGMVSyncController shared].surfaceVisible = NO;
-    SGRPlayerMotionSetMVShowing(NO);
-    UIView *cover = SGRPlayerCoverList();
-    if (cover && cover.alpha < 1.0) cover.alpha = 1.0;
+    SGMVSyncController *sync = [SGMVSyncController shared];
+    sync.surfaceVisible = NO;
+    if (!sync.active) SGRPlayerMotionSetMVShowing(NO);
 }
 
 %end
@@ -418,10 +545,10 @@ static void layoutMVOverlay(void) {
     sg_overlayInstalled = YES;
     [NSNotificationCenter.defaultCenter addObserverForName:SGMVStateDidChangeNotification object:nil queue:nil
                                                 usingBlock:^(NSNotification *note) {
-        dispatch_async(dispatch_get_main_queue(), ^{ layoutMVOverlay(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ updateMVOverlay(sg_npvHost.window != nil); });
     }];
     [NSNotificationCenter.defaultCenter addObserverForName:SGMVMatchDidUpdateNotification object:nil queue:nil
                                                 usingBlock:^(NSNotification *note) {
-        dispatch_async(dispatch_get_main_queue(), ^{ layoutMVOverlay(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ updateMVOverlay(sg_npvHost.window != nil); });
     }];
 }

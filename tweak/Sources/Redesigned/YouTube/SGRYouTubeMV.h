@@ -11,3 +11,4 @@ void SGRShowLandscapeMV(BOOL show);
 BOOL SGRLandscapeMVShowing(void);
 void SGRYouTubePresentVideoPicker(UIView *sourceView);
 NSArray<UIMenuElement *> *SGRYouTubePlayerMenuItems(UIView *moreButton);
+void SGRYouTubePlayerLyricsChanged(void);

@@ -32,6 +32,7 @@
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Headers/SPTEncoreIconView.h"
+#import "Redesigned/YouTube/SGRYouTubeMV.h"
 #import "Player.h"
 #import <objc/message.h>
 
@@ -127,6 +128,7 @@ UIView *SGRPlayerEncoreGlyphIn(SGRGlyphButton *button, NSString *name) {
 
 void SGRPlayerLyricsChanged(void) {
     SGRPlayerMotionLyricsChanged();
+    SGRYouTubePlayerLyricsChanged();
     SGRPlayerVisualiserUpdate();
     SGRGlyphButton *glyph = sg_lyricsGlyph;
     if (!glyph) return;

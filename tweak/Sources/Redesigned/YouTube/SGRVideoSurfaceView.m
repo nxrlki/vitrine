@@ -96,6 +96,20 @@ static UIButton *makeGlassCircleButton(NSString *symbolName, NSString *label) {
     return btn;
 }
 
+static void attachPressFeedback(UIButton *btn) {
+    __weak UIButton *weakBtn = btn;
+    [btn addAction:[UIAction actionWithHandler:^(UIAction *action) {
+        UIButton *b = weakBtn;
+        if (!b) return;
+        SGRAnimate(SGRMotionPress, ^{ b.transform = CGAffineTransformMakeScale(0.94, 0.94); }, nil);
+    }] forControlEvents:UIControlEventTouchDown];
+    [btn addAction:[UIAction actionWithHandler:^(UIAction *action) {
+        UIButton *b = weakBtn;
+        if (!b) return;
+        SGRAnimate(SGRMotionPress, ^{ b.transform = CGAffineTransformIdentity; }, nil);
+    }] forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+}
+
 static UIMenu *buildQualityMenu(SGMVSyncController *sync) {
     NSMutableArray<UIAction *> *actions = [NSMutableArray array];
     NSArray<NSNumber *> *heights = sync.availableHeights.count ? sync.availableHeights : @[@480, @720, @1080];
@@ -153,21 +167,23 @@ static NSString *formatMMSS(double seconds) {
     UIImageView *_poster;
     AVPlayerLayer *_playerLayer;
     CAGradientLayer *_topScrim;
-    CAGradientLayer *_bottomScrim;
     UIActivityIndicatorView *_spinner;
     UILabel *_errorLabel;
 
     UIView *_controlsOverlay;
-    UIButton *_closeBtn;
     UIButton *_qualityBtn;
-    UIButton *_pickerBtn;
+    UIButton *_fullscreenBtn;
+
+    UIView *_stripView;
+    UIButton *_closeBtn;
     UIButton *_audioBtn;
     UIButton *_nudgeBtn;
-    UIButton *_fullscreenBtn;
+    UIButton *_pickerBtn;
     UILabel *_syncLabel;
 
     NSTimer *_hideTimer;
     BOOL _controlsVisible;
+    BOOL _pausedScaleApplied;
     NSString *_loadedVideoID;
     BOOL _readyToDisplayObserved;
 }
@@ -179,12 +195,14 @@ static NSString *formatMMSS(double seconds) {
     self.clipsToBounds = NO;
 
     SGRShadowPlate *shadow = SGRShadowPlateIn(self, kMVShadowKey);
-    shadow.cornerRadius = SGRRadiusArtwork;
+    shadow.cornerRadius = SGRRadiusCard;
 
     _card = [UIView new];
     _card.backgroundColor = UIColor.blackColor;
-    _card.layer.cornerRadius = SGRRadiusArtwork;
+    _card.layer.cornerRadius = SGRRadiusCard;
     _card.layer.cornerCurve = kCACornerCurveContinuous;
+    _card.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+    _card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.11].CGColor;
     _card.clipsToBounds = YES;
     [self addSubview:_card];
 
@@ -196,12 +214,8 @@ static NSString *formatMMSS(double seconds) {
     [_card.layer addSublayer:_playerLayer];
 
     _topScrim = [CAGradientLayer layer];
-    _topScrim.colors = @[(id)[UIColor colorWithWhite:0 alpha:0.55].CGColor, (id)UIColor.clearColor.CGColor];
+    _topScrim.colors = @[(id)[UIColor colorWithWhite:0 alpha:0.50].CGColor, (id)UIColor.clearColor.CGColor];
     [_card.layer addSublayer:_topScrim];
-
-    _bottomScrim = [CAGradientLayer layer];
-    _bottomScrim.colors = @[(id)UIColor.clearColor.CGColor, (id)[UIColor colorWithWhite:0 alpha:0.65].CGColor];
-    [_card.layer addSublayer:_bottomScrim];
 
     _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
     _spinner.color = UIColor.whiteColor;
@@ -219,37 +233,53 @@ static NSString *formatMMSS(double seconds) {
     _controlsOverlay = [UIView new];
     [_card addSubview:_controlsOverlay];
 
-    _closeBtn = makeGlassPillButton(@"Canvas", @"photo.on.rectangle", NO, NO);
-    [_closeBtn addTarget:self action:@selector(handleClose) forControlEvents:UIControlEventTouchUpInside];
-    [_controlsOverlay addSubview:_closeBtn];
-
     _qualityBtn = makeGlassPillButton(@"1080p", nil, NO, YES);
     _qualityBtn.showsMenuAsPrimaryAction = YES;
+    attachPressFeedback(_qualityBtn);
     [_controlsOverlay addSubview:_qualityBtn];
-
-    _pickerBtn = makeGlassCircleButton(@"arrow.triangle.2.circlepath", @"Choose Music Video");
-    [_pickerBtn addTarget:self action:@selector(handlePicker) forControlEvents:UIControlEventTouchUpInside];
-    [_controlsOverlay addSubview:_pickerBtn];
 
     _fullscreenBtn = makeGlassCircleButton(@"arrow.up.left.and.arrow.down.right", @"Fullscreen Video");
     [_fullscreenBtn addTarget:self action:@selector(handleFullscreen) forControlEvents:UIControlEventTouchUpInside];
+    attachPressFeedback(_fullscreenBtn);
     [_controlsOverlay addSubview:_fullscreenBtn];
+
+    _stripView = [UIView new];
+    _stripView.clipsToBounds = NO;
+    [self addSubview:_stripView];
+
+    _closeBtn = makeGlassPillButton(@"Artwork", @"photo.on.rectangle", NO, NO);
+    [_closeBtn addTarget:self action:@selector(handleClose) forControlEvents:UIControlEventTouchUpInside];
+    attachPressFeedback(_closeBtn);
+    [_stripView addSubview:_closeBtn];
 
     _audioBtn = makeGlassPillButton(@"Track Audio", @"waveform", NO, NO);
     [_audioBtn addTarget:self action:@selector(handleAudioToggle) forControlEvents:UIControlEventTouchUpInside];
-    [_controlsOverlay addSubview:_audioBtn];
+    attachPressFeedback(_audioBtn);
+    [_stripView addSubview:_audioBtn];
 
     _nudgeBtn = makeGlassCircleButton(@"timer", @"Adjust Video Sync");
     _nudgeBtn.showsMenuAsPrimaryAction = YES;
-    [_controlsOverlay addSubview:_nudgeBtn];
+    attachPressFeedback(_nudgeBtn);
+    [_stripView addSubview:_nudgeBtn];
+
+    _pickerBtn = makeGlassCircleButton(@"film", @"Choose Music Video");
+    [_pickerBtn addTarget:self action:@selector(handlePicker) forControlEvents:UIControlEventTouchUpInside];
+    attachPressFeedback(_pickerBtn);
+    [_stripView addSubview:_pickerBtn];
 
     _syncLabel = [UILabel new];
     _syncLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
-    _syncLabel.textColor = [UIColor colorWithWhite:1 alpha:0.78];
+    _syncLabel.textColor = SGRSecondary();
+    _syncLabel.textAlignment = NSTextAlignmentCenter;
     _syncLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [_controlsOverlay addSubview:_syncLabel];
+    [self addSubview:_syncLabel];
+
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleFullscreen)];
+    doubleTap.numberOfTapsRequired = 2;
+    [_card addGestureRecognizer:doubleTap];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleSurfaceTap)];
+    [tap requireGestureRecognizerToFail:doubleTap];
     [_card addGestureRecognizer:tap];
 
     _controlsVisible = YES;
@@ -266,10 +296,19 @@ static NSString *formatMMSS(double seconds) {
     }
 }
 
+- (void)updatePosterOpacityAnimated:(BOOL)animated {
+    SGMVSyncController *sync = [SGMVSyncController shared];
+    BOOL videoReady = (_playerLayer.readyForDisplay && _playerLayer.player != nil && !sync.loading);
+    CGFloat target = videoReady ? 0.0 : 1.0;
+    if (fabs(_poster.alpha - target) < 0.01) return;
+    if (animated) SGRAnimate(SGRMotionFade, ^{ self->_poster.alpha = target; }, nil);
+    else _poster.alpha = target;
+}
+
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (object == _playerLayer && [keyPath isEqualToString:@"readyForDisplay"]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_poster.alpha = self->_playerLayer.readyForDisplay ? 0.0 : 1.0;
+            [self updatePosterOpacityAnimated:(self.window != nil)];
         });
     } else {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
@@ -288,7 +327,6 @@ static NSString *formatMMSS(double seconds) {
         self->_controlsOverlay.alpha = shown ? 1.0 : 0.0;
         self->_controlsOverlay.userInteractionEnabled = shown;
         self->_topScrim.opacity = shown ? 1.0f : 0.0f;
-        self->_bottomScrim.opacity = shown ? 1.0f : 0.0f;
     };
     if (animated) SGRAnimate(shown ? SGRMotionRespond : SGRMotionFade, apply, nil);
     else apply();
@@ -341,7 +379,7 @@ static NSString *formatMMSS(double seconds) {
         _playerLayer.player = targetPlayer;
         [CATransaction commit];
     }
-    _poster.alpha = (_playerLayer.readyForDisplay && targetPlayer != nil) ? 0.0 : 1.0;
+    [self updatePosterOpacityAnimated:(self.window != nil)];
 
     SGYouTubeMatch *match = sync.activeMatch ?: sync.currentTrackMatch;
     if (match && ![_loadedVideoID isEqualToString:match.videoID]) {
@@ -372,6 +410,19 @@ static NSString *formatMMSS(double seconds) {
     _nudgeBtn.menu = buildNudgeMenu(sync);
     _syncLabel.text = [sync syncStatusText];
 
+    BOOL paused = [sync isPaused] && !SGRReduceMotion();
+    if (paused != _pausedScaleApplied) {
+        _pausedScaleApplied = paused;
+        CGFloat scale = paused ? 0.96 : 1.0;
+        CGAffineTransform t = CGAffineTransformMakeScale(scale, scale);
+        void (^applyScale)(void) = ^{
+            self->_card.transform = t;
+            SGRShadowPlateIn(self, kMVShadowKey).transform = t;
+        };
+        if (self.window) SGRAnimate(SGRMotionLayout, applyScale, nil);
+        else applyScale();
+    }
+
     [self setNeedsLayout];
     if (sync.loading || sync.lastError.length) {
         [self setControlsShown:YES animated:NO];
@@ -390,48 +441,58 @@ static NSString *formatMMSS(double seconds) {
     if (aspect < 1.0 || aspect > 2.4) aspect = 16.0 / 9.0;
 
     CGFloat w = bounds.size.width;
-    CGFloat h = MIN(bounds.size.height, floor(w / aspect));
-    if (h < 140) h = MIN(bounds.size.height, floor(w * 9.0 / 16.0));
-    CGRect cardRect = CGRectMake(0, floor((bounds.size.height - h) * 0.5), w, h);
+    CGFloat stripGap = 14.0;
+    CGFloat labelGap = 6.0;
+    CGFloat labelH = 16.0;
+    CGFloat maxCardH = MAX(120.0, bounds.size.height - stripGap - kPillHeight - labelGap - labelH);
+    CGFloat h = MIN(maxCardH, round(w / aspect));
+    if (h < 120.0) h = MIN(bounds.size.height - kPillHeight - stripGap, round(w * 9.0 / 16.0));
 
-    _card.frame = cardRect;
+    CGFloat totalH = h + stripGap + kPillHeight + labelGap + labelH;
+    CGFloat cardY = MAX(0.0, floor((bounds.size.height - totalH) * 0.5));
+    CGRect cardRect = CGRectMake(0, cardY, w, h);
+
+    _card.bounds = CGRectMake(0, 0, cardRect.size.width, cardRect.size.height);
+    _card.center = CGPointMake(CGRectGetMidX(cardRect), CGRectGetMidY(cardRect));
     SGRShadowPlate *shadow = SGRShadowPlateIn(self, kMVShadowKey);
-    shadow.frame = cardRect;
+    shadow.bounds = _card.bounds;
+    shadow.center = _card.center;
 
     _poster.frame = _card.bounds;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _playerLayer.frame = _card.bounds;
-    _topScrim.frame = CGRectMake(0, 0, cardRect.size.width, 64);
-    _bottomScrim.frame = CGRectMake(0, MAX(0, cardRect.size.height - 68), cardRect.size.width, 68);
+    _topScrim.frame = CGRectMake(0, 0, cardRect.size.width, 54);
     [CATransaction commit];
 
     _spinner.center = CGPointMake(cardRect.size.width * 0.5, cardRect.size.height * 0.5);
-    _errorLabel.frame = CGRectInset(_card.bounds, 20, 48);
+    _errorLabel.frame = CGRectInset(_card.bounds, 20, 36);
     _controlsOverlay.frame = _card.bounds;
 
-    CGFloat pad = 12.0;
+    CGFloat pad = 10.0;
+    CGFloat qW = _qualityBtn.bounds.size.width;
+    _qualityBtn.center = CGPointMake(pad + qW * 0.5, pad + kPillHeight * 0.5);
+    _fullscreenBtn.center = CGPointMake(cardRect.size.width - pad - kCircleSide * 0.5, pad + kPillHeight * 0.5);
+
     CGFloat gap = 8.0;
-    _closeBtn.frame = CGRectMake(pad, pad, _closeBtn.bounds.size.width, kPillHeight);
+    CGFloat rowW = _closeBtn.bounds.size.width + gap + _audioBtn.bounds.size.width + gap + kCircleSide + gap + kCircleSide;
+    CGFloat stripY = CGRectGetMaxY(cardRect) + stripGap;
+    _stripView.frame = CGRectMake(0, stripY, w, kPillHeight);
 
-    CGFloat topRight = cardRect.size.width - pad;
-    _fullscreenBtn.frame = CGRectMake(topRight - kCircleSide, pad + (kPillHeight - kCircleSide) * 0.5, kCircleSide, kCircleSide);
-    topRight = CGRectGetMinX(_fullscreenBtn.frame) - gap;
+    CGFloat x = MAX(0.0, floor((w - rowW) * 0.5));
+    CGFloat midY = kPillHeight * 0.5;
+    _closeBtn.center = CGPointMake(x + _closeBtn.bounds.size.width * 0.5, midY);
+    x += _closeBtn.bounds.size.width + gap;
 
-    _pickerBtn.frame = CGRectMake(topRight - kCircleSide, pad + (kPillHeight - kCircleSide) * 0.5, kCircleSide, kCircleSide);
-    topRight = CGRectGetMinX(_pickerBtn.frame) - gap;
+    _audioBtn.center = CGPointMake(x + _audioBtn.bounds.size.width * 0.5, midY);
+    x += _audioBtn.bounds.size.width + gap;
 
-    CGFloat qW = MIN(_qualityBtn.bounds.size.width, MAX(60, topRight - CGRectGetMaxX(_closeBtn.frame) - gap));
-    _qualityBtn.frame = CGRectMake(topRight - qW, pad, qW, kPillHeight);
+    _nudgeBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
+    x += kCircleSide + gap;
 
-    CGFloat bottomY = cardRect.size.height - pad - kPillHeight;
-    _audioBtn.frame = CGRectMake(pad, bottomY, _audioBtn.bounds.size.width, kPillHeight);
-    _nudgeBtn.frame = CGRectMake(cardRect.size.width - pad - kCircleSide,
-                                 bottomY + (kPillHeight - kCircleSide) * 0.5, kCircleSide, kCircleSide);
+    _pickerBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
 
-    CGFloat labelLeft = CGRectGetMaxX(_audioBtn.frame) + 10;
-    CGFloat labelRight = CGRectGetMinX(_nudgeBtn.frame) - 8;
-    _syncLabel.frame = CGRectMake(labelLeft, bottomY, MAX(0, labelRight - labelLeft), kPillHeight);
+    _syncLabel.frame = CGRectMake(8, CGRectGetMaxY(_stripView.frame) + labelGap, MAX(0, w - 16), labelH);
 }
 
 @end

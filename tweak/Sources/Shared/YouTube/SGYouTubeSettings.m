@@ -89,23 +89,42 @@ static void runExtractorDiagnostic(void) {
         }
         SGYouTubeCandidate *first = results.firstObject;
         SGYouTubeResolve(first.videoID, ^(SGYouTubeResolvedVideo *resolved, NSError *resErr) {
-            double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
             if (!resolved || resErr) {
                 showSimpleAlert(@"Extractor Resolve Failed",
                                 [NSString stringWithFormat:@"Matched: %@ (%@)\nResolve error: %@",
                                  first.title, first.videoID, resErr.localizedDescription ?: @"No streams"]);
                 return;
             }
-            NSMutableArray *heights = [NSMutableArray array];
-            for (SGYouTubeStreamVariant *v in resolved.videoVariants) [heights addObject:[NSString stringWithFormat:@"%ldp", (long)v.height]];
-            NSString *summary = [NSString stringWithFormat:
-                @"Source: %@\nLatency: %.0f ms\nVideo: %@ (%@)\nChannel: %@\nHeights: %@\nAdaptive Audio: %@\nHLS Fallback: %@\nLoudnessDb: %@",
-                resolved.extractorSource, ms, resolved.title, resolved.videoID, resolved.channelName,
-                heights.count ? [heights componentsJoinedByString:@", "] : @"HLS only",
-                resolved.audioStream ? @"Yes (M4A)" : @"No",
-                resolved.hlsURL ? @"Yes" : @"No",
-                isnan(resolved.loudnessDB) ? @"N/A (-4.5 dB fallback)" : [NSString stringWithFormat:@"%.2f dB", resolved.loudnessDB]];
-            showSimpleAlert(@"Extractor Test Passed", summary);
+            SGYouTubeStreamVariant *probeVar = nil;
+            for (SGYouTubeStreamVariant *v in resolved.videoVariants) {
+                if (v.height <= 1080) probeVar = v;
+            }
+            if (!probeVar) probeVar = resolved.videoVariants.lastObject;
+
+            void (^showSummary)(NSString *probeLine) = ^(NSString *probeLine) {
+                double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+                NSMutableArray *heights = [NSMutableArray array];
+                for (SGYouTubeStreamVariant *v in resolved.videoVariants) [heights addObject:[NSString stringWithFormat:@"%ldp", (long)v.height]];
+                NSString *loudText = isnan(resolved.loudnessDB)
+                    ? @"N/A (-4.5 dB fallback)"
+                    : [NSString stringWithFormat:@"%+.2f dB (-> -%.2f dB gain)", resolved.loudnessDB, fmax(0.0, resolved.loudnessDB)];
+                NSString *summary = [NSString stringWithFormat:
+                    @"Source: %@\nLatency: %.0f ms\nVideo: %@ (%@)\nChannel: %@\nHeights: %@\nAdaptive Audio: %@\nStream Probe: %@\nLoudness: %@",
+                    resolved.extractorSource, ms, resolved.title, resolved.videoID, resolved.channelName,
+                    heights.count ? [heights componentsJoinedByString:@", "] : @"HLS only",
+                    resolved.audioStream ? @"Yes (M4A)" : @"No",
+                    probeLine,
+                    loudText];
+                showSimpleAlert(@"Extractor Test Passed", summary);
+            };
+
+            if (probeVar) {
+                SGYouTubeProbeVariant(probeVar, resolved.userAgent, ^(BOOL ok, NSInteger statusCode, NSInteger segmentCount, NSString *detail) {
+                    showSummary([NSString stringWithFormat:@"%@ (%@)", ok ? @"OK" : @"FAILED", detail]);
+                });
+            } else {
+                showSummary(@"HLS only");
+            }
         });
     });
 }

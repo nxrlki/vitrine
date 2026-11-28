@@ -190,10 +190,14 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 
 @implementation SGMVSyncController {
     AVPlayer *_audioPlayer;
+    AVPlayerItem *_observedVideoItem;
+    id _audioEndObserver;
     NSTimer *_syncTimer;
     NSUInteger _generation;
     BOOL _inBackground;
     BOOL _correlating;
+    BOOL _pendingFromSpotify;
+    double _pendingTargetPos;
     double _trackDuration;
 }
 
@@ -218,6 +222,54 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     SPTPlayerState *now = SGPlayerState();
     if (now) [self playerStateDidChange:now];
     return self;
+}
+
+- (void)dealloc {
+    [self unobserveVideoItem];
+    if (_audioEndObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:_audioEndObserver];
+        _audioEndObserver = nil;
+    }
+}
+
+- (void)unobserveVideoItem {
+    if (_observedVideoItem) {
+        @try {
+            [_observedVideoItem removeObserver:self forKeyPath:@"status"];
+        } @catch (NSException *ignored) {}
+        _observedVideoItem = nil;
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if ([keyPath isEqualToString:@"status"] && [object isKindOfClass:AVPlayerItem.class]) {
+        AVPlayerItem *item = (AVPlayerItem *)object;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (item != self->_observedVideoItem || item != self->_videoPlayer.currentItem || !self.active) return;
+            if (item.status == AVPlayerItemStatusReadyToPlay) {
+                self.loading = NO;
+                self.lastError = nil;
+                double pos = self->_pendingFromSpotify
+                    ? MAX(0, [self currentPlaybackTimeSeconds] + self.introOffset + self.manualNudge)
+                    : MAX(0, self->_pendingTargetPos);
+                [self.videoPlayer seekToTime:CMTimeMakeWithSeconds(pos, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+                if (![self isPaused] && self.surfaceVisible && !self->_inBackground) {
+                    [self.videoPlayer play];
+                } else {
+                    [self.videoPlayer pause];
+                }
+                SGYouTubeLog(@"MV ready (%ldp) at %.1fs", (long)self.activeHeight, pos);
+                [self postStateChanged];
+            } else if (item.status == AVPlayerItemStatusFailed) {
+                self.loading = NO;
+                self.lastError = item.error.localizedDescription ?: @"Video stream failed";
+                SGYouTubeLog(@"MV playback failed (%ldp): %@", (long)self.activeHeight, item.error);
+                [self postStateChanged];
+            }
+        });
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
 }
 
 - (void)postStateChanged {
@@ -305,8 +357,8 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     SGYouTubeResolve(match.videoID, ^(SGYouTubeResolvedVideo *resolved, NSError *error) {
         SGMVSyncController *strong = weakSelf;
         if (!strong || strong->_generation != gen || !strong.active) return;
-        strong.loading = NO;
         if (!resolved || error) {
+            strong.loading = NO;
             strong.lastError = error.localizedDescription ?: @"Stream extraction failed";
             SGYouTubeLog(@"MV start failed: %@", strong.lastError);
             [strong postStateChanged];
@@ -349,37 +401,54 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     if (targetPos < 0) targetPos = 0;
 
     SGYouTubeStreamVariant *videoVar = [self variantForMaxHeight:maxHeight];
-    NSURL *videoURL = videoVar.url ?: _resolved.hlsURL;
-    if (!videoURL) {
+    if (!videoVar && !_resolved.hlsURL) {
+        _loading = NO;
         _lastError = @"No playable video URL";
         return;
     }
+
+    _loading = YES;
+    _lastError = nil;
+    _pendingFromSpotify = fromSpotify;
+    _pendingTargetPos = targetPos;
     _activeHeight = videoVar ? videoVar.height : 1080;
 
-    AVURLAsset *vAsset = [self assetForURL:videoURL];
+    if (videoVar.width > 0 && videoVar.height > 0) {
+        _videoAspectRatio = (double)videoVar.width / (double)videoVar.height;
+    }
+
+    AVURLAsset *vAsset = videoVar ? SGYouTubeAssetForVariant(videoVar, _resolved.userAgent) : [self assetForURL:_resolved.hlsURL];
+    if (!vAsset) {
+        _loading = NO;
+        _lastError = @"Unable to build video asset";
+        return;
+    }
+
     AVPlayerItem *vItem = [AVPlayerItem playerItemWithAsset:vAsset];
     if (!videoVar && _resolved.hlsURL) {
         vItem.preferredMaximumResolution = CGSizeMake(maxHeight * 16.0 / 9.0, maxHeight);
     }
     vItem.preferredForwardBufferDuration = 8.0;
 
-    // Observe natural aspect ratio once ready
-    __weak SGMVSyncController *weakSelf = self;
-    [vAsset loadTracksWithMediaType:AVMediaTypeVideo completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
-        AVAssetTrack *vt = tracks.firstObject;
-        if (!vt) return;
-        CGSize nat = CGSizeApplyAffineTransform(vt.naturalSize, vt.preferredTransform);
-        double w = fabs(nat.width), h = fabs(nat.height);
-        if (w > 10 && h > 10) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                SGMVSyncController *strong = weakSelf;
-                if (!strong) return;
-                strong.videoAspectRatio = w / h;
-                [strong postStateChanged];
-            });
-        }
-    }];
+    if (!(videoVar.width > 0 && videoVar.height > 0)) {
+        __weak SGMVSyncController *weakSelf = self;
+        [vAsset loadTracksWithMediaType:AVMediaTypeVideo completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
+            AVAssetTrack *vt = tracks.firstObject;
+            if (!vt) return;
+            CGSize nat = CGSizeApplyAffineTransform(vt.naturalSize, vt.preferredTransform);
+            double w = fabs(nat.width), h = fabs(nat.height);
+            if (w > 10 && h > 10) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    SGMVSyncController *strong = weakSelf;
+                    if (!strong) return;
+                    strong.videoAspectRatio = w / h;
+                    [strong postStateChanged];
+                });
+            }
+        }];
+    }
 
+    [self unobserveVideoItem];
     if (!_videoPlayer) {
         _videoPlayer = [AVPlayer playerWithPlayerItem:vItem];
         _videoPlayer.muted = YES;
@@ -388,6 +457,8 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         [_videoPlayer replaceCurrentItemWithPlayerItem:vItem];
         _videoPlayer.muted = YES;
     }
+    _observedVideoItem = vItem;
+    [vItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:nil];
 
     [_videoPlayer seekToTime:CMTimeMakeWithSeconds(targetPos, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
 
@@ -410,10 +481,30 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         [(id<SPTPlayer>)player pause:nil];
     }
 
-    AVURLAsset *aAsset = [self assetForURL:_resolved.audioStream.url];
+    if (_audioEndObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:_audioEndObserver];
+        _audioEndObserver = nil;
+    }
+
+    AVURLAsset *aAsset = SGYouTubeAssetForVariant(_resolved.audioStream, _resolved.userAgent);
     AVPlayerItem *aItem = [AVPlayerItem playerItemWithAsset:aAsset];
     double loudness = _resolved.loudnessDB;
     __weak SGMVSyncController *weakSelf = self;
+    _audioEndObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                                                       object:aItem
+                                                                        queue:nil
+                                                                   usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGMVSyncController *strong = weakSelf;
+            if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo) return;
+            [strong stopRestoringSpotify:NO];
+            id p = SGPlayer();
+            if ([p respondsToSelector:@selector(skipToNextTrackWithOptions:)]) {
+                [(id<SPTPlayer>)p skipToNextTrackWithOptions:nil];
+            }
+        });
+    }];
+
     [aAsset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
         AVAssetTrack *track = tracks.firstObject;
         AVMutableAudioMix *mix = buildAudioMixForTrack(track, loudness);
@@ -421,6 +512,7 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
             SGMVSyncController *strong = weakSelf;
             if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo) return;
             if (mix) aItem.audioMix = mix;
+            [AVAudioSession.sharedInstance setActive:YES error:nil];
             [strong->_audioPlayer seekToTime:CMTimeMakeWithSeconds(seconds, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
             [strong->_audioPlayer play];
             if (strong.surfaceVisible && !strong->_inBackground) [strong.videoPlayer play];
@@ -437,6 +529,10 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 }
 
 - (void)stopYouTubeAudio {
+    if (_audioEndObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:_audioEndObserver];
+        _audioEndObserver = nil;
+    }
     [_audioPlayer pause];
     [_audioPlayer replaceCurrentItemWithPlayerItem:nil];
     SGDSPSetExternalActive(NO);
@@ -445,6 +541,7 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 - (void)tearDownPlayers {
     [_syncTimer invalidate];
     _syncTimer = nil;
+    [self unobserveVideoItem];
     atomic_store_explicit(&sg_spArming, false, memory_order_release);
     SGAudioSetSecondaryReader(NULL);
     [self stopYouTubeAudio];
@@ -681,9 +778,11 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     SGAudioSetSecondaryReader(secondaryCapture);
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        // 1. Fetch first ~448 KB of low-bitrate M4A
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:audioURL];
-        [req setValue:@"bytes=0-458751" forHTTPHeaderField:@"Range"];
+        // 1. Fetch first ~448 KB of low-bitrate M4A using query &range= (googlevideo 403s open-ended headers)
+        NSString *abs = audioURL.absoluteString ?: @"";
+        NSString *sep = [abs containsString:@"?"] ? @"&" : @"?";
+        NSURL *probeURL = [NSURL URLWithString:[NSString stringWithFormat:@"%@%@range=0-458751", abs, sep]] ?: audioURL;
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:probeURL];
         if (ua.length) [req setValue:ua forHTTPHeaderField:@"User-Agent"];
 
         dispatch_semaphore_t dlSem = dispatch_semaphore_create(0);

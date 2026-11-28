@@ -39,6 +39,7 @@ typedef NS_ENUM(NSInteger, SGYouTubeMVAudioMode) {
 
 @interface SGYouTubeStreamVariant : NSObject
 @property (nonatomic) NSInteger itag;
+@property (nonatomic) NSInteger width;
 @property (nonatomic) NSInteger height;
 @property (nonatomic) NSInteger fps;
 @property (nonatomic) NSInteger bitrate;
@@ -48,6 +49,10 @@ typedef NS_ENUM(NSInteger, SGYouTubeMVAudioMode) {
 @property (nonatomic) BOOL audioOnly;
 @property (nonatomic) BOOL muxed;
 @property (nonatomic) int64_t contentLength;
+@property (nonatomic) int64_t initRangeStart;
+@property (nonatomic) int64_t initRangeEnd;
+@property (nonatomic) int64_t indexRangeStart;
+@property (nonatomic) int64_t indexRangeEnd;
 @end
 
 @interface SGYouTubeResolvedVideo : NSObject
@@ -92,6 +97,9 @@ void SGYouTubeSearch(NSString *query, NSUInteger limit,
                      void (^completion)(NSArray<SGYouTubeCandidate *> *results, NSError *error));
 void SGYouTubeResolve(NSString *videoID,
                       void (^completion)(SGYouTubeResolvedVideo *resolved, NSError *error));
+AVURLAsset *SGYouTubeAssetForVariant(SGYouTubeStreamVariant *variant, NSString *userAgent);
+void SGYouTubeProbeVariant(SGYouTubeStreamVariant *variant, NSString *userAgent,
+                           void (^completion)(BOOL ok, NSInteger statusCode, NSInteger segmentCount, NSString *detail));
 
 #pragma mark - Track <-> MV Matching
 
