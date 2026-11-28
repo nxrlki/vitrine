@@ -3,6 +3,7 @@
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Redesigned/Player/Player.h"
+#import "Settings/SGModPage.h"
 #import "Settings/SGPageStyle.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/YouTube/SGYouTube.h"
@@ -212,11 +213,11 @@ static BOOL sg_overlayInstalled;
 @end
 
 void SGRYouTubePresentVideoPicker(UIView *sourceView) {
-    id<SPTPlayerTrack> track = SGPlayerState().track;
+    SPTPlayerTrack *track = SGPlayerState().track;
     NSString *uri = SGURIString(track.URI);
     if (!uri.length) return;
 
-    NSString *artist = track.artistTitle ?: @"";
+    NSString *artist = track.artistName ?: @"";
     NSString *title = SGYouTubeCleanQueryTitle(track.trackTitle ?: @"");
     NSString *query = [[NSString stringWithFormat:@"%@ %@", artist, title]
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -229,13 +230,29 @@ void SGRYouTubePresentVideoPicker(UIView *sourceView) {
     nav.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     SGPresentDark(nav);
+
+    UIWindow *preferredWindow = sourceView.window;
+    __block int tries = 0;
+    __block void (^present)(void);
+    present = ^{
+        UIViewController *top = preferredWindow && !preferredWindow.hidden ? preferredWindow.rootViewController : nil;
+        while (top.presentedViewController) top = top.presentedViewController;
+        if (!top) top = SGTopController();
+        if ((top.isBeingDismissed || top.isBeingPresented || top.transitionCoordinator) && ++tries < 20) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), present);
+            return;
+        }
+        present = nil;
+        [top presentViewController:nav animated:YES completion:nil];
+    };
+    dispatch_async(dispatch_get_main_queue(), present);
 }
 
 #pragma mark - ⋯ Player Menu Items
 
 NSArray<UIMenuElement *> *SGRYouTubePlayerMenuItems(UIView *moreButton) {
     if (!SGEnabled(SGKeyYouTubeEnabled)) return @[];
-    id<SPTPlayerTrack> track = SGPlayerState().track;
+    SPTPlayerTrack *track = SGPlayerState().track;
     if (!track) return @[];
 
     SGMVSyncController *sync = [SGMVSyncController shared];

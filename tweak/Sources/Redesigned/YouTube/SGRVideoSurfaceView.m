@@ -653,9 +653,9 @@ static BOOL sg_mvLandscapeShut;
     }
     _poster.hidden = (sync.videoPlayer != nil && !sync.loading);
 
-    id<SPTPlayerTrack> track = SGPlayerState().track;
+    SPTPlayerTrack *track = SGPlayerState().track;
     _titleLabel.text = track.trackTitle ?: (match.title ?: @"Music Video");
-    _artistLabel.text = track.artistTitle ?: (match.channelName ?: @"YouTube");
+    _artistLabel.text = track.artistName ?: (match.channelName ?: @"YouTube");
 
     NSString *qLabel = sync.activeHeight > 0 ? [NSString stringWithFormat:@"%ldp", (long)sync.activeHeight] : @"Auto";
     updateGlassPillButton(_qualityBtn, qLabel, nil, NO, YES);

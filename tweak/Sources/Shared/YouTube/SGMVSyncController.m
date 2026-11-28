@@ -195,7 +195,6 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     BOOL _inBackground;
     BOOL _correlating;
     double _trackDuration;
-    id _audioTimeObserver;
 }
 
 + (instancetype)shared {
@@ -366,8 +365,8 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 
     // Observe natural aspect ratio once ready
     __weak SGMVSyncController *weakSelf = self;
-    [vAsset loadValuesAsynchronouslyForKeys:@[@"tracks"] completionHandler:^{
-        AVAssetTrack *vt = [vAsset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    [vAsset loadTracksWithMediaType:AVMediaTypeVideo completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
+        AVAssetTrack *vt = tracks.firstObject;
         if (!vt) return;
         CGSize nat = CGSizeApplyAffineTransform(vt.naturalSize, vt.preferredTransform);
         double w = fabs(nat.width), h = fabs(nat.height);
@@ -411,16 +410,12 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         [(id<SPTPlayer>)player pause:nil];
     }
 
-    if (_audioTimeObserver && _audioPlayer) {
-        [_audioPlayer removeTimeObserver:_audioTimeObserver];
-        _audioTimeObserver = nil;
-    }
     AVURLAsset *aAsset = [self assetForURL:_resolved.audioStream.url];
     AVPlayerItem *aItem = [AVPlayerItem playerItemWithAsset:aAsset];
     double loudness = _resolved.loudnessDB;
     __weak SGMVSyncController *weakSelf = self;
-    [aAsset loadValuesAsynchronouslyForKeys:@[@"tracks"] completionHandler:^{
-        AVAssetTrack *track = [aAsset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+    [aAsset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
+        AVAssetTrack *track = tracks.firstObject;
         AVMutableAudioMix *mix = buildAudioMixForTrack(track, loudness);
         dispatch_async(dispatch_get_main_queue(), ^{
             SGMVSyncController *strong = weakSelf;
@@ -442,10 +437,6 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
 }
 
 - (void)stopYouTubeAudio {
-    if (_audioTimeObserver && _audioPlayer) {
-        [_audioPlayer removeTimeObserver:_audioTimeObserver];
-        _audioTimeObserver = nil;
-    }
     [_audioPlayer pause];
     [_audioPlayer replaceCurrentItemWithPlayerItem:nil];
     SGDSPSetExternalActive(NO);
@@ -720,7 +711,13 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         [m4aData writeToFile:tmpPath atomically:YES];
         NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:tmpURL options:nil];
-        AVAssetTrack *aTrack = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+        __block AVAssetTrack *aTrack = nil;
+        dispatch_semaphore_t trackSem = dispatch_semaphore_create(0);
+        [asset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
+            aTrack = tracks.firstObject;
+            dispatch_semaphore_signal(trackSem);
+        }];
+        dispatch_semaphore_wait(trackSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
         AVAssetReader *reader = aTrack ? [AVAssetReader assetReaderWithAsset:asset error:nil] : nil;
         NSDictionary *outSettings = @{
             AVFormatIDKey: @(kAudioFormatLinearPCM),
