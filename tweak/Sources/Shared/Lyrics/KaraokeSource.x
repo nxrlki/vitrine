@@ -104,6 +104,15 @@ NSDictionary<NSString *, NSString *> *SGCurrentSpclientHeaders(void) {
     return sg_spclientHeaders;
 }
 
+void SGSpclientHeaders(void (^use)(NSDictionary<NSString *, NSString *> *headers)) {
+    if (sg_spclientHeaders) {
+        use(sg_spclientHeaders);
+        return;
+    }
+    if (!sg_headersWaiting) sg_headersWaiting = [NSMutableArray array];
+    [sg_headersWaiting addObject:[use copy]];
+}
+
 NSString *SGCurrentSpclientUsername(void) {
     return sg_spclientUsername;
 }
