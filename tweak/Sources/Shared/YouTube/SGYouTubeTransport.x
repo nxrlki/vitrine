@@ -151,6 +151,26 @@ static void notifyExternalStateChanged(void) {
     [self playInternalCandidate:candidate isRetry:NO recordHistory:YES];
 }
 
+- (void)playFromPlaylistEntry:(SGYouTubePlaylistEntry *)entry
+             followingEntries:(NSArray<SGYouTubePlaylistEntry *> *)following
+          nextSpotifyTrackURI:(NSString *)nextTrackURI
+                  playlistURI:(NSString *)playlistURI {
+    SGYouTubeCandidate *first = [entry asCandidate];
+    if (!first.videoID.length || !SGEnabled(SGKeyYouTubeEnabled)) return;
+    if (_currentTrack && ![_currentTrack.videoID isEqualToString:first.videoID]) {
+        [_history addObject:_currentTrack];
+        if (_history.count > 40) [_history removeObjectAtIndex:0];
+    }
+    [_uQueue removeAllObjects];
+    for (SGYouTubePlaylistEntry *fe in following) {
+        SGYouTubeCandidate *fc = [fe asCandidate];
+        if (fc.videoID.length) [_uQueue addObject:fc];
+    }
+    _playlistReturnTrackURI = nextTrackURI.length ? [nextTrackURI copy] : nil;
+    _playlistReturnContextURI = playlistURI.length ? [playlistURI copy] : nil;
+    [self playInternalCandidate:first isRetry:NO recordHistory:YES];
+}
+
 - (void)playInternalCandidate:(SGYouTubeCandidate *)candidate isRetry:(BOOL)isRetry recordHistory:(BOOL)recordHistory {
     if (!candidate.videoID.length) return;
     if ([SGMVSyncController shared].active) {
@@ -606,7 +626,7 @@ static void notifyExternalStateChanged(void) {
         id spPlayer = SGPlayer();
         if (u && [spPlayer respondsToSelector:@selector(playTrack:fromContext:)]) {
             NSURL *cu = ctxURI.length ? [NSURL URLWithString:ctxURI] : nil;
-            [(id)spPlayer performSelector:@selector(playTrack:fromContext:) withObject:u withObject:cu];
+            [(NSObject *)spPlayer playTrack:u fromContext:cu];
             return;
         }
         if (u) SGOpenSpotifyURI(u);
@@ -975,6 +995,8 @@ static void notifyExternalStateChanged(void) {
     self.active = NO;
     self.loading = NO;
     _wantPlaying = NO;
+    _playlistReturnTrackURI = nil;
+    _playlistReturnContextURI = nil;
     [self tearDownPlayersKeepingQueues:NO];
     [self uninstallRemoteCommands];
     self.currentTrack = nil;
