@@ -24,6 +24,8 @@
 NSNotificationName const SGYouTubeTransportStateDidChangeNotification = @"spotifyglass.youtube.transportStateDidChange";
 
 static CFAbsoluteTime sg_ytHandlingRemoteUntil = 0;
+static NSMutableDictionary<NSString *, NSString *> *sg_ytResolvedSpotifyIDByVideo;
+static NSMutableDictionary<NSString *, NSDictionary *> *sg_ytSpotifyMetaByTrackID;
 
 static void notifyExternalStateChanged(void) {
     [NSNotificationCenter.defaultCenter postNotificationName:SGYouTubeTransportStateDidChangeNotification object:[SGYouTubeTransport shared]];
@@ -1104,14 +1106,7 @@ static void notifyExternalStateChanged(void) {
     if (_cmdSeek) { [cc.changePlaybackPositionCommand removeTarget:_cmdSeek]; _cmdSeek = nil; }
 }
 
-@end
-
 #pragma mark - Shared Lyrics Bridge for YouTube Tracks (Vitrine Native Pipeline + Spotify ID Resolution)
-
-static NSMutableDictionary<NSString *, NSString *> *sg_ytResolvedSpotifyIDByVideo;
-static NSMutableDictionary<NSString *, NSDictionary *> *sg_ytSpotifyMetaByTrackID;
-
-@implementation SGYouTubeTransport (SGYTSpotifyLyricsResolve)
 
 - (void)resolveSpotifyTrackForCandidate:(SGYouTubeCandidate *)candidate generation:(NSUInteger)gen {
     NSString *vid = candidate.videoID;

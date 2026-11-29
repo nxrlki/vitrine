@@ -332,7 +332,8 @@ static CGFloat screenRadius(void) {
 static __weak UIView *sg_playerOverlay, *sg_npvView, *sg_headerHost;
 static __weak id sg_activeFollower;
 static NSUInteger sg_healGen;
-static BOOL sg_interactiveDismissSeen;
+static CFTimeInterval sg_interactivePullAt;
+static BOOL sg_npvDisappearing;
 
 static BOOL isVitrineOrEffectView(UIView *v) {
     if (!v || [v isKindOfClass:UIVisualEffectView.class]) return YES;
@@ -373,20 +374,27 @@ void SGRPlayerNoteHeaderHost(UIView *host) {
 }
 
 void SGRPlayerNoteInteractivePull(void) {
-    sg_interactiveDismissSeen = YES;
+    sg_interactivePullAt = CACurrentMediaTime();
 }
 
-static void healPlayerGlassNow(NSString *reason) {
-    if (!SGPlayerIsOpen() || sg_activeFollower) return;
+static BOOL healPlayerGlassNow(NSString *reason, BOOL forceRebuild) {
+    if (!SGPlayerIsOpen() || sg_activeFollower) return NO;
     UIWindow *win = (sg_headerHost ?: sg_npvView ?: sg_playerOverlay).window;
-    if (!win) return;
+    if (!win) return NO;
     UIView *root = sg_playerOverlay.window ? sg_playerOverlay : (sg_npvView.window ? sg_npvView : nil);
     if (!root) {
         UIView *v = sg_headerHost;
         while (v.superview && v.superview != win) v = v.superview;
         root = v;
     }
-    if (!root || !root.window) return;
+    if (!root || !root.window) return NO;
+
+    CALayer *drawn = root.layer.presentationLayer ?: root.layer;
+    BOOL atTop = fabs(drawn.frame.origin.y) <= 1.5 && drawn.frame.size.width >= win.bounds.size.width - 2.0;
+    if (!atTop) return NO;
+
+    BOOL hasAnimations = root.layer.animationKeys.count > 0;
+    if (hasAnimations && !forceRebuild) return NO;
 
     NSMutableSet<UIView *> *targets = [NSMutableSet set];
     for (UIView *anchor in @[sg_headerHost ?: NSNull.null, sg_npvView ?: NSNull.null, sg_playerOverlay ?: NSNull.null]) {
@@ -460,7 +468,7 @@ static void healPlayerGlassNow(NSString *reason) {
             [fixes addObject:[NSString stringWithFormat:@"%@.cornerConfig", tag]];
         }
     }
-    if (idle && sg_playerOverlay.layer.animationKeys.count == 0 && sg_playerOverlay.superview) {
+    if (idle && !hasAnimations && sg_playerOverlay.superview) {
         for (UIView *sub in [sg_playerOverlay.superview.subviews copy]) {
             if ([NSStringFromClass(sub.class) containsString:@"Replicant"]) {
                 [sub removeFromSuperview];
@@ -470,27 +478,31 @@ static void healPlayerGlassNow(NSString *reason) {
     }
     [CATransaction commit];
 
-    if (root.layer.animationKeys.count == 0) {
-        SGRRebuildGlassIn(root);
-    }
+    SGRRebuildGlassIn(root);
 
     static NSUInteger logged;
     if (fixes.count && logged++ < 10) {
         SGLog(@"player glass heal (%@): fixed [%@]", reason ?: @"?", [fixes componentsJoinedByString:@", "]);
     }
+    return YES;
 }
 
 void SGRSchedulePlayerGlassHeal(NSString *reason) {
-    if (!sg_interactiveDismissSeen) return;
+    if (sg_interactivePullAt <= 0 || CACurrentMediaTime() - sg_interactivePullAt >= 5.0) return;
     NSUInteger gen = ++sg_healGen;
     NSString *tag = [reason copy];
-    static const double kDelays[] = {0.08, 0.38, 0.68};
-    for (size_t i = 0; i < 3; i++) {
-        BOOL last = (i == 2);
+    __block BOOL rebuilt = NO;
+    static const double kDelays[] = {0.06, 0.22, 0.45, 0.72, 1.05, 1.45};
+    for (size_t i = 0; i < sizeof(kDelays) / sizeof(kDelays[0]); i++) {
+        BOOL force = (i >= 4);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kDelays[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (gen != sg_healGen) return;
-            healPlayerGlassNow(tag);
-            if (last) sg_interactiveDismissSeen = NO;
+            if (gen != sg_healGen || rebuilt) return;
+            if (healPlayerGlassNow(tag, force)) {
+                rebuilt = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (gen == sg_healGen) healPlayerGlassNow(tag, NO);
+                });
+            }
         });
     }
 }
@@ -514,6 +526,7 @@ static SGRPlayerMorph *morphFor(SPTBarOverlayPresentationTransition *transition,
     %orig;
     double p = [self progress];
     BOOL mid = (p > 0.001 && p < 0.999);
+    if (mid) SGRPlayerNoteInteractivePull();
     SGRPlayerMorph *morph = morphFor(self, mid);
     if (morph) {
         [morph apply:p];
@@ -527,6 +540,9 @@ static SGRPlayerMorph *morphFor(SPTBarOverlayPresentationTransition *transition,
             [morph tearDown];
             objc_setAssociatedObject(self, &kMorphKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+    }
+    if (!mid && p >= 0.999) {
+        SGRSchedulePlayerGlassHeal(@"barOverlay returned to 1.0");
     }
 }
 
@@ -674,9 +690,12 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
     if (!overlay || overlay.superview != container) return;
     sg_playerOverlay = overlay;
     if (fromVC.transitionCoordinator) {
-        if (!to.isBeingPresented && context.isInteractive) sg_interactiveDismissSeen = YES;
+        if (!to.isBeingPresented && context.isInteractive) SGRPlayerNoteInteractivePull();
         [fromVC.transitionCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-            if (ctx.isCancelled) SGRSchedulePlayerGlassHeal(@"fromVC coordinator cancelled");
+            if (ctx.isCancelled) {
+                SGRPlayerNoteInteractivePull();
+                SGRSchedulePlayerGlassHeal(@"fromVC coordinator cancelled");
+            }
         }];
     }
     SGRMorphFollower *old = objc_getAssociatedObject(transition, &kFollowerKey);
@@ -686,7 +705,7 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
     // Interactive dismissals slide full-size without attaching _mask/sublayerTransform/runAtSpeed,
     // preventing broken Liquid Glass backdrops if the user swipes down and cancels.
     if (!to.isBeingPresented && context.isInteractive) {
-        sg_interactiveDismissSeen = YES;
+        SGRPlayerNoteInteractivePull();
         return;
     }
     SGRPlayerMorph *morph = [[SGRPlayerMorph alloc] initWithContainer:container overlay:overlay bar:ivarOf(transition, "npbSnapshotView") barRest:CGRectZero];
@@ -735,20 +754,34 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
 %hook _TtC19NowPlaying_ViewImpl24NowPlayingViewController
 - (void)viewWillDisappear:(BOOL)animated {
     %orig;
+    sg_npvDisappearing = YES;
     UIViewController *vc = (UIViewController *)self;
     if (vc.viewIfLoaded) sg_npvView = vc.viewIfLoaded;
     id<UIViewControllerTransitionCoordinator> coordinator = vc.transitionCoordinator;
     if (!coordinator) return;
-    if (coordinator.initiallyInteractive) sg_interactiveDismissSeen = YES;
+    if (coordinator.initiallyInteractive) SGRPlayerNoteInteractivePull();
     [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-        if (ctx.isCancelled) SGRSchedulePlayerGlassHeal(@"npvWillDisappear cancelled");
+        if (ctx.isCancelled) {
+            SGRPlayerNoteInteractivePull();
+            SGRSchedulePlayerGlassHeal(@"npvWillDisappear cancelled");
+        }
     }];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig;
+    sg_npvDisappearing = NO;
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     UIView *view = ((UIViewController *)self).viewIfLoaded;
     if (view) sg_npvView = view;
+    if (sg_npvDisappearing) {
+        sg_npvDisappearing = NO;
+        SGRPlayerNoteInteractivePull();
+        SGRSchedulePlayerGlassHeal(@"npvDidAppear after cancel");
+    }
 }
 %end
 
