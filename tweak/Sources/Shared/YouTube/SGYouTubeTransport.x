@@ -7,6 +7,7 @@
 #import "Headers/SPTPlayer.h"
 #import "Shared/AudioEffects/AudioEffects.h"
 #import "Shared/Lyrics/Lyrics.h"
+#import "Shared/LyricsSources/LyricsSources.h"
 #import "Shared/Navigation/Links.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/SpeedPitch.h"
@@ -49,6 +50,7 @@ static void notifyExternalStateChanged(void) {
 - (void)seekAudioToSeconds:(double)rawTarget completion:(void (^)(void))done;
 - (void)publishNowPlayingInfo;
 - (void)postStateChanged;
+- (void)resolveSpotifyTrackForCandidate:(SGYouTubeCandidate *)candidate generation:(NSUInteger)gen;
 @end
 
 @implementation SGYouTubeTransport {
@@ -80,6 +82,7 @@ static void notifyExternalStateChanged(void) {
     BOOL _syncingSpeed;
     NSString *_playlistReturnTrackURI;
     NSString *_playlistReturnContextURI;
+    NSString *_pausedSpotifyTrackURI;
 
     id _cmdPlay;
     id _cmdPause;
@@ -178,9 +181,10 @@ static void notifyExternalStateChanged(void) {
     }
     SGDSPSetMuteSpotifyOutput(NO);
 
-    _suppressSpotifyObserverUntil = CFAbsoluteTimeGetCurrent() + 1.5;
+    _suppressSpotifyObserverUntil = CFAbsoluteTimeGetCurrent() + 0.35;
     id spPlayer = SGPlayer();
     SPTPlayerState *spState = SGPlayerState();
+    _pausedSpotifyTrackURI = [SGURIString(spState.track.URI) copy];
     if (spState && !spState.isPaused && [spPlayer respondsToSelector:@selector(pause:)]) {
         [(id<SPTPlayer>)spPlayer pause:nil];
     }
@@ -207,10 +211,7 @@ static void notifyExternalStateChanged(void) {
     [self publishNowPlayingInfo];
     [self postStateChanged];
 
-    NSString *lyricsTrackID = [@"yt:" stringByAppendingString:candidate.videoID];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        SGKaraokeRequestLyrics(lyricsTrackID);
-    });
+    [self resolveSpotifyTrackForCandidate:candidate generation:gen];
 
     if (recordHistory && SGFlag(SGKeyYouTubeAutoplay, YES)) {
         [self refreshRadioFromSeed:candidate.videoID resetExisting:(_rQueue.count < 3)];
@@ -1015,10 +1016,13 @@ static void notifyExternalStateChanged(void) {
 
 - (void)playerStateDidChange:(SPTPlayerState *)state {
     if (!_active) return;
-    if (state.isPlaying && !state.isPaused &&
-        CFAbsoluteTimeGetCurrent() >= _suppressSpotifyObserverUntil &&
-        CFAbsoluteTimeGetCurrent() >= sg_ytHandlingRemoteUntil) {
-        SGYouTubeLog(@"Spotify playback started; stopping standalone YouTube transport");
+    if (CFAbsoluteTimeGetCurrent() < sg_ytHandlingRemoteUntil) return;
+    NSString *uri = SGURIString(state.track.URI);
+    BOOL loading = [state respondsToSelector:@selector(isLoading)] && state.isLoading;
+    BOOL changedTrack = uri.length && ![uri isEqualToString:_pausedSpotifyTrackURI] && (!state.isPaused || loading);
+    BOOL resumedPlaying = state.isPlaying && !state.isPaused && CFAbsoluteTimeGetCurrent() >= _suppressSpotifyObserverUntil;
+    if (changedTrack || resumedPlaying) {
+        SGYouTubeLog(@"Spotify playback active (%@); stopping standalone YouTube transport", uri ?: @"");
         [self stop];
     }
 }
@@ -1102,7 +1106,147 @@ static void notifyExternalStateChanged(void) {
 
 @end
 
-#pragma mark - Shared Lyrics Bridge for YouTube Tracks
+#pragma mark - Shared Lyrics Bridge for YouTube Tracks (Vitrine Native Pipeline + Spotify ID Resolution)
+
+static NSMutableDictionary<NSString *, NSString *> *sg_ytResolvedSpotifyIDByVideo;
+static NSMutableDictionary<NSString *, NSDictionary *> *sg_ytSpotifyMetaByTrackID;
+
+@implementation SGYouTubeTransport (SGYTSpotifyLyricsResolve)
+
+- (void)resolveSpotifyTrackForCandidate:(SGYouTubeCandidate *)candidate generation:(NSUInteger)gen {
+    NSString *vid = candidate.videoID;
+    if (!vid.length) return;
+    if (!sg_ytResolvedSpotifyIDByVideo) sg_ytResolvedSpotifyIDByVideo = [NSMutableDictionary dictionary];
+    if (!sg_ytSpotifyMetaByTrackID) sg_ytSpotifyMetaByTrackID = [NSMutableDictionary dictionary];
+
+    NSString *cachedID = sg_ytResolvedSpotifyIDByVideo[vid] ?: SGYouTubeLookupSpotifyTrackIDForVideo(vid);
+    if (cachedID.length == 22) {
+        sg_ytResolvedSpotifyIDByVideo[vid] = cachedID;
+        NSString *parsedTitle = nil, *parsedArtist = nil;
+        SGYouTubeParseTitleAndArtist(candidate.title ?: @"", candidate.channelName ?: @"", &parsedTitle, &parsedArtist);
+        if (!sg_ytSpotifyMetaByTrackID[cachedID]) {
+            sg_ytSpotifyMetaByTrackID[cachedID] = @{
+                @"title": parsedTitle ?: (candidate.title ?: vid),
+                @"artist": parsedArtist ?: (candidate.channelName ?: @""),
+                @"album": @"",
+                @"seconds": @(0),
+            };
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGKaraokeRequestLyrics(cachedID);
+            [self postStateChanged];
+        });
+        return;
+    }
+
+    NSString *ytFallbackKey = [@"yt:" stringByAppendingString:vid];
+    NSDictionary<NSString *, NSString *> *headers = SGCurrentSpclientHeaders();
+    NSString *auth = headers[@"authorization"];
+    NSString *parsedTitle = nil, *parsedArtist = nil;
+    SGYouTubeParseTitleAndArtist(candidate.title ?: @"", candidate.channelName ?: @"", &parsedTitle, &parsedArtist);
+
+    if (!auth.length || !parsedTitle.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGKaraokeRequestLyrics(ytFallbackKey);
+        });
+        return;
+    }
+
+    NSString *queryStr = parsedArtist.length && ![parsedArtist isEqualToString:@"YouTube"]
+        ? [NSString stringWithFormat:@"%@ %@", parsedTitle, parsedArtist]
+        : parsedTitle;
+    NSString *encoded = [queryStr stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet];
+    if (!encoded.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGKaraokeRequestLyrics(ytFallbackKey);
+        });
+        return;
+    }
+
+    NSURL *searchURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.spotify.com/v1/search?type=track&limit=5&q=%@", encoded]];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:searchURL];
+    req.timeoutInterval = 4.0;
+    [req setValue:auth forHTTPHeaderField:@"Authorization"];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+    __weak SGYouTubeTransport *weakSelf = self;
+    NSString *targetTitle = SGLyricsFoldedText(SGLyricsBareTitle(parsedTitle));
+    NSString *targetArtist = SGLyricsFoldedText(SGLyricsLeadArtist(parsedArtist ?: @""));
+    [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSInteger status = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+        id json = (status == 200 && data.length) ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSArray *items = ([json isKindOfClass:NSDictionary.class] && [json[@"tracks"] isKindOfClass:NSDictionary.class]) ? json[@"tracks"][@"items"] : nil;
+
+        NSString *matchedID = nil;
+        NSDictionary *matchedMeta = nil;
+        NSInteger bestScore = 0;
+
+        if ([items isKindOfClass:NSArray.class]) {
+            for (id item in items) {
+                if (![item isKindOfClass:NSDictionary.class]) continue;
+                NSString *tid = item[@"id"];
+                NSString *tName = item[@"name"];
+                if (![tid isKindOfClass:NSString.class] || tid.length != 22 || ![tName isKindOfClass:NSString.class]) continue;
+
+                NSString *firstArtist = @"";
+                NSArray *artists = item[@"artists"];
+                if ([artists isKindOfClass:NSArray.class] && [artists.firstObject isKindOfClass:NSDictionary.class]) {
+                    NSString *an = artists.firstObject[@"name"];
+                    if ([an isKindOfClass:NSString.class]) firstArtist = an;
+                }
+                NSString *albumName = @"";
+                if ([item[@"album"] isKindOfClass:NSDictionary.class] && [item[@"album"][@"name"] isKindOfClass:NSString.class]) {
+                    albumName = item[@"album"][@"name"];
+                }
+                NSInteger durSec = [item[@"duration_ms"] respondsToSelector:@selector(integerValue)] ? ([item[@"duration_ms"] integerValue] / 1000) : 0;
+
+                NSString *candT = SGLyricsFoldedText(SGLyricsBareTitle(tName));
+                NSString *candA = SGLyricsFoldedText(SGLyricsLeadArtist(firstArtist));
+                NSInteger sc = 0;
+                if (targetTitle.length && candT.length) {
+                    if ([candT isEqualToString:targetTitle]) sc += 40;
+                    else if ([candT containsString:targetTitle] || [targetTitle containsString:candT]) sc += 25;
+                }
+                if (targetArtist.length > 1 && candA.length > 1) {
+                    if ([candA isEqualToString:targetArtist] || [candA containsString:targetArtist] || [targetArtist containsString:candA]) sc += 30;
+                }
+                if (candidate.durationSeconds > 0 && durSec > 0 && fabs(candidate.durationSeconds - durSec) <= 20.0) {
+                    sc += 10;
+                }
+                if (sc >= 50 && sc > bestScore) {
+                    bestScore = sc;
+                    matchedID = tid;
+                    matchedMeta = @{
+                        @"title": tName,
+                        @"artist": firstArtist,
+                        @"album": albumName,
+                        @"seconds": @(durSec),
+                    };
+                }
+            }
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGYouTubeTransport *strong = weakSelf;
+            if (!strong) return;
+            if (matchedID) {
+                if (!sg_ytResolvedSpotifyIDByVideo) sg_ytResolvedSpotifyIDByVideo = [NSMutableDictionary dictionary];
+                if (!sg_ytSpotifyMetaByTrackID) sg_ytSpotifyMetaByTrackID = [NSMutableDictionary dictionary];
+                sg_ytResolvedSpotifyIDByVideo[vid] = matchedID;
+                sg_ytSpotifyMetaByTrackID[matchedID] = matchedMeta;
+                SGYouTubeLog(@"matched YT %@ -> Spotify track %@ for Vitrine lyrics", vid, matchedID);
+                if (strong.active && strong->_generation == gen && [strong.currentTrack.videoID isEqualToString:vid]) {
+                    SGKaraokeRequestLyrics(matchedID);
+                    [strong postStateChanged];
+                }
+            } else if (strong.active && strong->_generation == gen && [strong.currentTrack.videoID isEqualToString:vid]) {
+                SGKaraokeRequestLyrics(ytFallbackKey);
+            }
+        });
+    }] resume];
+}
+
+@end
 
 BOOL SGYouTubeLyricsIs(NSString *trackID) {
     return [trackID isKindOfClass:NSString.class] && [trackID hasPrefix:@"yt:"];
@@ -1111,10 +1255,14 @@ BOOL SGYouTubeLyricsIs(NSString *trackID) {
 NSString *SGYouTubeLyricsPlayingTrack(void) {
     SGYouTubeTransport *xt = [SGYouTubeTransport shared];
     if (!xt.active || !xt.currentTrack.videoID.length) return nil;
+    NSString *resolvedSP = sg_ytResolvedSpotifyIDByVideo[xt.currentTrack.videoID];
+    if (resolvedSP.length == 22) return resolvedSP;
     return [@"yt:" stringByAppendingString:xt.currentTrack.videoID];
 }
 
 NSDictionary<NSString *, id> *SGYouTubeLyricsInfo(NSString *trackID) {
+    if (!trackID.length) return nil;
+    if (sg_ytSpotifyMetaByTrackID[trackID]) return sg_ytSpotifyMetaByTrackID[trackID];
     if (!SGYouTubeLyricsIs(trackID)) return nil;
     NSString *vid = [trackID substringFromIndex:3];
     if (!vid.length) return nil;
@@ -1138,12 +1286,12 @@ NSDictionary<NSString *, id> *SGYouTubeLyricsInfo(NSString *trackID) {
     NSString *parsedTitle = nil;
     NSString *parsedArtist = nil;
     SGYouTubeParseTitleAndArtist(match.title ?: @"", match.channelName ?: @"", &parsedTitle, &parsedArtist);
-    double dur = match.durationSeconds > 0 ? match.durationSeconds : ([xt.currentTrack.videoID isEqualToString:vid] ? [xt durationSeconds] : 0);
+    // Keep seconds = 0 for fallback "yt:" queries so BiniLyrics/Unison do not drop MVs over intro/credits duration deltas.
     return @{
         @"title": parsedTitle ?: (match.title ?: vid),
         @"artist": parsedArtist ?: (match.channelName ?: @""),
         @"album": @"",
-        @"seconds": @((NSInteger)llround(dur)),
+        @"seconds": @(0),
     };
 }
 

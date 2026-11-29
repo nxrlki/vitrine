@@ -314,6 +314,7 @@ static void triggerControlPressSpring(UIView *view, BOOL pressed, CGFloat scale)
 #pragma mark - Mini-Player Card Overlay (1:1 NowPlayingBar Match + Inline Tab-Bar Docking)
 
 @interface SGRYouTubeBarCard : UIView
+@property (nonatomic) BOOL usesHostGlass;
 - (void)syncWithTransport;
 - (CGRect)artworkFrameInView:(UIView *)target;
 @end
@@ -381,14 +382,14 @@ static UIView *makeAirPlayRoutePicker(void) {
     _routePicker = makeAirPlayRoutePicker();
     [_routeHolder addSubview:_routePicker];
 
-    _routeGlyph = [[SGRGlyphView alloc] initWithSymbol:@"airplayaudio" pointSize:16 weight:UIImageSymbolWeightRegular];
+    _routeGlyph = [[SGRGlyphView alloc] initWithSymbol:@"airplayaudio" pointSize:20 weight:UIImageSymbolWeightRegular];
     _routeGlyph.userInteractionEnabled = NO;
     _routeGlyph.isAccessibilityElement = NO;
     _routeGlyph.tintColor = SGRSecondary();
     [_routeHolder addSubview:_routeGlyph];
     [self addSubview:_routeHolder];
 
-    _playBtn = [SGRYTGlyphButton buttonWithSymbol:@"play.fill" pointSize:18 weight:UIImageSymbolWeightRegular label:@"Play or Pause"];
+    _playBtn = [SGRYTGlyphButton buttonWithSymbol:@"play.fill" pointSize:20 weight:UIImageSymbolWeightRegular label:@"Play or Pause"];
     _playBtn.onTap = ^{
         BOOL wasPaused = [[SGYouTubeTransport shared] isPaused];
         SGPlayFeedback(wasPaused ? SGFeedbackPlay : SGFeedbackPause);
@@ -438,16 +439,19 @@ static UIView *makeAirPlayRoutePicker(void) {
 }
 
 - (void)ensureGlass {
-    if (self.bounds.size.width < 10 || self.bounds.size.height < 10) return;
-    if (@available(iOS 26.0, *)) {
-        UIView *pane = SGGlassFor(_glassHost, kBarGlassKey);
-        pane.frame = _glassHost.bounds;
-        SGShapeGlass(pane, kCardRadius, YES);
-    } else {
-        SGRGlassFloatingCard(_glassHost, kBarGlassKey, kBarFilmKey, kCardRadius);
-        UIView *pane = objc_getAssociatedObject(_glassHost, kBarGlassKey);
-        if (pane) SGRDarkenGlass(pane, kBarDimKey, kCardRadius, SGRBarDim);
+    if (_usesHostGlass) {
+        _glassHost.hidden = YES;
+        return;
     }
+    _glassHost.hidden = NO;
+    if (self.bounds.size.width < 10 || self.bounds.size.height < 10) return;
+    CGFloat radius = MIN(kCardRadius, _glassHost.bounds.size.height * 0.5);
+    UIView *pane = SGGlassFor(_glassHost, kBarGlassKey);
+    if (pane.overrideUserInterfaceStyle != UIUserInterfaceStyleDark) pane.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    pane.frame = _glassHost.bounds;
+    SGShapeGlass(pane, radius, NO);
+    SGRDarkenGlass(pane, kBarDimKey, radius, SGRBarDim);
+    SGRGlassFilm(_glassHost, kBarFilmKey, pane, radius);
 }
 
 - (CGRect)artworkFrameInView:(UIView *)target {
@@ -518,35 +522,40 @@ static UIView *makeAirPlayRoutePicker(void) {
     CGRect b = self.bounds;
     CGFloat h = b.size.height;
     CGFloat w = b.size.width;
-    BOOL narrow = w < 260.0;
-    BOOL hideConnect = SGFlag(SGRHideBarConnect, NO) || (narrow && !SGFlag(SGRKeyBarInlineConnect, NO));
+    BOOL inRow = SGRTabBarMinimized();
+    BOOL hideConnect = SGFlag(SGRHideBarConnect, NO) || (inRow && !SGHidden(SGRKeyBarInlineConnect));
 
-    _artwork.frame = CGRectMake(8, floor((h - 40.0) * 0.5), 40.0, 40.0);
+    _artwork.frame = CGRectMake(8.0, round((h - 40.0) * 0.5), 40.0, 40.0);
+    _artwork.layer.cornerRadius = 20.0;
+    _artwork.layer.cornerCurve = kCACornerCurveContinuous;
 
-    CGFloat btnW = 36.0;
+    CGFloat btnW = 40.0;
     CGFloat rightEdge = w - 8.0;
-    _playBtn.frame = CGRectMake(rightEdge - btnW, floor((h - 36.0) * 0.5), btnW, 36.0);
+    _playBtn.frame = CGRectMake(rightEdge - btnW, round((h - 40.0) * 0.5), btnW, 40.0);
     rightEdge = CGRectGetMinX(_playBtn.frame) - 2.0;
 
     _routeHolder.hidden = hideConnect;
     if (!hideConnect) {
-        _routeHolder.frame = CGRectMake(rightEdge - 32.0, floor((h - 36.0) * 0.5), 32.0, 36.0);
+        _routeHolder.frame = CGRectMake(rightEdge - 36.0, round((h - 40.0) * 0.5), 36.0, 40.0);
         _routePicker.frame = _routeHolder.bounds;
         _routeGlyph.center = CGPointMake(CGRectGetMidX(_routeHolder.bounds), CGRectGetMidY(_routeHolder.bounds));
         rightEdge = CGRectGetMinX(_routeHolder.frame) - 4.0;
     }
 
-    CGFloat textX = CGRectGetMaxX(_artwork.frame) + 10.0;
+    CGFloat textX = CGRectGetMaxX(_artwork.frame) + 8.0;
     CGFloat textW = MAX(20.0, rightEdge - textX);
-    if (narrow) {
-        _artistLabel.hidden = YES;
-        _titleLabel.frame = CGRectMake(textX, floor((h - 20.0) * 0.5), textW, 20.0);
-    } else {
-        _artistLabel.hidden = NO;
-        _titleLabel.frame = CGRectMake(textX, 9.0, textW, 19.0);
-        _artistLabel.frame = CGRectMake(textX, 29.0, textW, 16.0);
-    }
-    _progressTrack.frame = CGRectMake(52.0, h - 5.0, MAX(40.0, w - 104.0), 2.0);
+    CGFloat titleH = ceil(_titleLabel.font.lineHeight);
+    CGFloat artistH = ceil(_artistLabel.font.lineHeight);
+    BOOL two = !inRow && _artistLabel.text.length > 0;
+    CGFloat shared = 2.0;
+    CGFloat top = round((h - titleH - (two ? artistH - shared : 0.0)) * 0.5);
+    _titleLabel.frame = CGRectMake(textX, top, textW, titleH);
+    _artistLabel.frame = CGRectMake(textX, top + titleH - shared, textW, artistH);
+    _artistLabel.alpha = two ? 1.0 : 0.0;
+    _artistLabel.hidden = !two;
+
+    CGFloat progW = inRow ? MAX(0.0, rightEdge - 52.0 - 4.0) : MAX(0.0, w - 160.0);
+    _progressTrack.frame = CGRectMake(52.0, h - 6.0, progW, 2.0);
     [self updateProgress];
 }
 
@@ -728,7 +737,6 @@ static __weak SGRYouTubePlayerController *sg_fullPlayer;
 @end
 
 @implementation SGRYouTubePlayerController {
-    UIView *_backdropDim;
     UIView *_sheet;
     SGRArtworkField *_field;
     UIView *_visualiser;
@@ -802,6 +810,25 @@ static __weak SGRYouTubePlayerController *sg_fullPlayer;
     id _lyricsObs;
     id _fluidObs;
     id _routeObs;
+
+    // 1:1 PlayerMorph.x card-morph engine
+    BOOL _morphActive;
+    BOOL _morphClosingDismiss;
+    CGRect _morphCard;
+    CGFloat _morphCardRadius;
+    CGRect _morphBarArt;
+    CGRect _morphStageArtInSheet;
+    CGFloat _morphStageRadius;
+    UIView *_morphBgSheet;
+    CALayer *_morphMask;
+    UIImageView *_morphFlyingArt;
+    UIView *_morphBarSnapshot;
+    __weak UIView *_morphHiddenBar;
+    CGFloat _morphProgress;
+    CGFloat _morphTarget;
+    CGFloat _morphVelocity;
+    CADisplayLink *_morphLink;
+    __weak id<UIViewControllerContextTransitioning> _activeTransitionCtx;
 }
 
 - (UIStatusBarStyle)preferredStatusBarStyle {
@@ -845,12 +872,6 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     self.view.backgroundColor = UIColor.clearColor;
     _hideShuffle = SGFlag(SGRKeyPlayerHideShuffle, NO);
     _hideRepeat = SGFlag(SGRKeyPlayerHideRepeat, NO);
-
-    _backdropDim = [UIView new];
-    _backdropDim.backgroundColor = UIColor.blackColor;
-    _backdropDim.alpha = 0.55;
-    _backdropDim.userInteractionEnabled = NO;
-    [self.view addSubview:_backdropDim];
 
     _sheet = [UIView new];
     _sheet.backgroundColor = SGRNeutralField();
@@ -1198,6 +1219,8 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 - (void)dealloc {
     [_lyricsRestTimer invalidate];
     [_displayLink invalidate];
+    [_morphLink invalidate];
+    if (_morphHiddenBar) _morphHiddenBar.alpha = 1.0;
     if (_transportObs) [NSNotificationCenter.defaultCenter removeObserver:_transportObs];
     if (_playlistObs) [NSNotificationCenter.defaultCenter removeObserver:_playlistObs];
     if (_lyricsObs) [NSNotificationCenter.defaultCenter removeObserver:_lyricsObs];
@@ -1706,6 +1729,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 
     [self updateAccentColors];
     [self refreshLyricsAvailability];
+    [_karaokeView setNeedsLayout];
     [self tick];
     [self.view setNeedsLayout];
 }
@@ -1777,7 +1801,22 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     if (artist.length) SGRPresentYouTubeSearchQuery(self, artist);
 }
 
-#pragma mark - Gestures & Interactive Dismiss
+static SGRYouTubeBarCard *activeBarCardInWindow(UIWindow *window);
+
+static CGFloat ytMorphLerp(CGFloat a, CGFloat b, CGFloat t) {
+    return a + (b - a) * t;
+}
+
+static CGRect ytMorphLerpRect(CGRect a, CGRect b, CGFloat t) {
+    return CGRectMake(ytMorphLerp(a.origin.x, b.origin.x, t), ytMorphLerp(a.origin.y, b.origin.y, t),
+                      ytMorphLerp(a.size.width, b.size.width, t), ytMorphLerp(a.size.height, b.size.height, t));
+}
+
+static CGFloat ytMorphRamp(CGFloat from, CGFloat to, CGFloat t) {
+    return MIN(1.0, MAX(0.0, (t - from) / (to - from)));
+}
+
+#pragma mark - Gestures & Unified 1:1 PlayerMorph Card Morph
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     if (gestureRecognizer == _coverHold2x) {
@@ -1801,8 +1840,219 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     return YES;
 }
 
+- (void)stopMorphSpring {
+    [_morphLink invalidate];
+    _morphLink = nil;
+}
+
+- (BOOL)beginMorphInView:(UIView *)hostView {
+    if (_morphActive) return YES;
+    if (!hostView || CGRectIsEmpty(hostView.bounds)) return NO;
+    if (_stageMode == SGRYTStageLyrics) {
+        [self setStageMode:_lastMediaStage animated:NO];
+    }
+    self.view.frame = hostView.bounds;
+    [self.view layoutIfNeeded];
+
+    CGFloat cardR = kCardRadius;
+    CGRect card = SGRYouTubeBarCardFrameIn(self.view, &cardR);
+    CGRect barArt = SGRYouTubeBarArtworkFrameIn(self.view);
+    if (CGRectIsNull(card) || CGRectIsEmpty(card)) return NO;
+
+    _morphActive = YES;
+    _morphCard = card;
+    _morphCardRadius = cardR;
+    _morphBarArt = barArt;
+
+    SGRYouTubeBarCard *barCard = activeBarCardInWindow(self.view.window ?: hostView.window);
+    if (barCard) {
+        UIView *snap = [barCard snapshotViewAfterScreenUpdates:NO];
+        if (snap) {
+            snap.userInteractionEnabled = NO;
+            snap.frame = card;
+            [self.view addSubview:snap];
+            _morphBarSnapshot = snap;
+        }
+        barCard.alpha = 0.0;
+        _morphHiddenBar = barCard;
+    }
+
+    _morphBgSheet = [[UIView alloc] initWithFrame:card];
+    _morphBgSheet.userInteractionEnabled = NO;
+    _morphBgSheet.backgroundColor = _field.fieldColor ?: SGRNeutralField();
+    _morphBgSheet.layer.cornerCurve = kCACornerCurveContinuous;
+    _morphBgSheet.clipsToBounds = YES;
+    [self.view insertSubview:_morphBgSheet belowSubview:_sheet];
+
+    _morphMask = [CALayer layer];
+    _morphMask.backgroundColor = UIColor.blackColor.CGColor;
+    _morphMask.cornerCurve = kCACornerCurveContinuous;
+    _sheet.layer.mask = _morphMask;
+    _sheet.layer.cornerRadius = 0.0;
+
+    UIView *stageView = (_stageMode == SGRYTStageCover) ? (UIView *)_coverArtwork : (UIView *)_videoSurface;
+    if (stageView && !CGRectIsEmpty(stageView.bounds)) {
+        _morphStageArtInSheet = [stageView convertRect:stageView.bounds toView:_sheet];
+        _morphStageRadius = (_stageMode == SGRYTStageCover) ? SGRRadiusArtwork : kVideoRadius;
+    } else {
+        _morphStageArtInSheet = CGRectNull;
+        _morphStageRadius = SGRRadiusArtwork;
+    }
+
+    UIImage *art = [self currentArtworkImage];
+    if (art && !CGRectIsNull(_morphBarArt) && !CGRectIsNull(_morphStageArtInSheet)) {
+        _morphFlyingArt = [[UIImageView alloc] initWithImage:art];
+        _morphFlyingArt.userInteractionEnabled = NO;
+        _morphFlyingArt.contentMode = UIViewContentModeScaleAspectFill;
+        _morphFlyingArt.clipsToBounds = YES;
+        _morphFlyingArt.layer.cornerCurve = kCACornerCurveContinuous;
+        [self.view addSubview:_morphFlyingArt];
+        _coverArtwork.alpha = 0.0;
+    }
+    return YES;
+}
+
+- (void)applyMorphProgress:(CGFloat)t {
+    if (!_morphActive) return;
+    t = MIN(1.0, MAX(0.0, t));
+    _morphProgress = t;
+
+    CGRect full = self.view.bounds;
+    CGRect sheet = ytMorphLerpRect(_morphCard, full, t);
+    CGFloat radius = ytMorphLerp(_morphCardRadius, deviceScreenRadius(), t);
+    CGFloat scale = full.size.width > 0 ? sheet.size.width / full.size.width : 1.0;
+
+    CGSize size = _sheet.bounds.size;
+    CGPoint middle = CGPointMake(size.width * 0.5, size.height * 0.5);
+    CGPoint target = sheet.origin;
+    CGPoint shift = CGPointMake(target.x - middle.x + scale * middle.x, target.y - middle.y + scale * middle.y);
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [UIView performWithoutAnimation:^{
+        self->_sheet.layer.sublayerTransform = CATransform3DScale(CATransform3DMakeTranslation(shift.x, shift.y, 0), scale, scale, 1.0);
+        self->_morphMask.frame = CGRectMake(target.x, target.y, sheet.size.width, sheet.size.height);
+        self->_morphMask.cornerRadius = radius;
+        self->_sheet.alpha = ytMorphRamp(0.08, 0.55, t);
+
+        self->_morphBgSheet.frame = sheet;
+        self->_morphBgSheet.layer.cornerRadius = radius;
+        self->_morphBgSheet.alpha = ytMorphRamp(0.0, 0.15, t);
+
+        if (self->_morphBarSnapshot) {
+            CGRect bf = self->_morphCard;
+            bf.origin.y = sheet.origin.y;
+            self->_morphBarSnapshot.frame = bf;
+            self->_morphBarSnapshot.alpha = 1.0 - ytMorphRamp(0.0, 0.25, t);
+        }
+
+        if (self->_morphFlyingArt && !CGRectIsNull(self->_morphStageArtInSheet)) {
+            CGRect from = CGRectOffset(self->_morphBarArt, -self->_morphCard.origin.x, -self->_morphCard.origin.y);
+            CGRect cov = self->_morphStageArtInSheet;
+            CGRect to = CGRectMake(middle.x + scale * (cov.origin.x - middle.x) + shift.x,
+                                   middle.y + scale * (cov.origin.y - middle.y) + shift.y,
+                                   cov.size.width * scale, cov.size.height * scale);
+            to = CGRectOffset(to, -sheet.origin.x, -sheet.origin.y);
+            self->_morphFlyingArt.frame = CGRectOffset(ytMorphLerpRect(from, to, t), sheet.origin.x, sheet.origin.y);
+            self->_morphFlyingArt.layer.cornerRadius = ytMorphLerp(from.size.width * 0.5, self->_morphStageRadius * scale, t);
+            if (self->_stageMode == SGRYTStageVideo) {
+                self->_morphFlyingArt.alpha = 1.0 - ytMorphRamp(0.65, 1.0, t);
+                self->_videoWrap.alpha = ytMorphRamp(0.55, 0.92, t);
+            } else {
+                self->_morphFlyingArt.alpha = 1.0;
+            }
+        }
+    }];
+    [CATransaction commit];
+}
+
+- (void)endMorphAtOpen:(BOOL)opened {
+    [self stopMorphSpring];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _sheet.layer.sublayerTransform = CATransform3DIdentity;
+    if (_sheet.layer.mask == _morphMask) _sheet.layer.mask = nil;
+    _sheet.layer.cornerRadius = 0.0;
+    _sheet.alpha = 1.0;
+    _coverArtwork.alpha = 1.0;
+    _videoWrap.alpha = (_stageMode == SGRYTStageVideo) ? 1.0 : 0.0;
+    [_morphBgSheet removeFromSuperview];
+    [_morphFlyingArt removeFromSuperview];
+    [_morphBarSnapshot removeFromSuperview];
+    [CATransaction commit];
+
+    if (_morphHiddenBar) _morphHiddenBar.alpha = 1.0;
+    _morphHiddenBar = nil;
+    _morphBgSheet = nil;
+    _morphMask = nil;
+    _morphFlyingArt = nil;
+    _morphBarSnapshot = nil;
+    _morphActive = NO;
+}
+
+- (void)finishDismissAfterMorph {
+    [self endMorphAtOpen:NO];
+    [_lyricsRestTimer invalidate];
+    _lyricsRestTimer = nil;
+    [_displayLink invalidate];
+    _displayLink = nil;
+    [SGYouTubeTransport shared].videoSurfaceVisible = NO;
+    _morphClosingDismiss = NO;
+    [self dismissViewControllerAnimated:NO completion:nil];
+}
+
+- (void)runMorphSpringTo:(CGFloat)target velocity:(CGFloat)vel dismissOnSettle:(BOOL)dismissCtxless {
+    [self stopMorphSpring];
+    _morphTarget = target;
+    _morphVelocity = vel;
+    _morphClosingDismiss = dismissCtxless;
+    _morphLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(stepMorphSpring:)];
+    _morphLink.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+    [_morphLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+- (void)stepMorphSpring:(CADisplayLink *)link {
+    CFTimeInterval rawDt = link.targetTimestamp - link.timestamp;
+    CGFloat dt = (rawDt > 0.001 && rawDt < 0.05) ? (CGFloat)rawDt : (1.0 / 60.0);
+    const CGFloat omega = (_morphTarget < 0.5) ? 28.0 : 24.0;
+    const CGFloat zeta = 0.94;
+    CGFloat x = _morphProgress - _morphTarget;
+    CGFloat accel = -omega * omega * x - 2.0 * zeta * omega * _morphVelocity;
+    _morphVelocity += accel * dt;
+    CGFloat nextT = _morphProgress + _morphVelocity * dt;
+    [self applyMorphProgress:nextT];
+
+    BOOL settled = (fabs(nextT - _morphTarget) < 0.0025 && fabs(_morphVelocity) < 0.025) ||
+                   (_morphTarget <= 0.001 && nextT <= 0.002) ||
+                   (_morphTarget >= 0.999 && nextT >= 0.998);
+    if (!settled) return;
+
+    [self applyMorphProgress:_morphTarget];
+    [self stopMorphSpring];
+
+    id<UIViewControllerContextTransitioning> ctx = _activeTransitionCtx;
+    _activeTransitionCtx = nil;
+    if (ctx) {
+        BOOL opened = (_morphTarget >= 0.5);
+        [self endMorphAtOpen:opened];
+        if (!opened) [self.view removeFromSuperview];
+        _presenting = NO;
+        [ctx completeTransition:!ctx.transitionWasCancelled];
+    } else if (_morphClosingDismiss) {
+        [self finishDismissAfterMorph];
+    } else {
+        [self endMorphAtOpen:YES];
+    }
+}
+
 - (void)dismissSelf {
-    if (_presenting) return;
+    if (_presenting || _morphClosingDismiss) return;
+    if (!SGRReduceMotion() && [self beginMorphInView:self.view]) {
+        [self applyMorphProgress:1.0];
+        [self runMorphSpringTo:0.0 velocity:0.0 dismissOnSettle:YES];
+        return;
+    }
+    [self endMorphAtOpen:NO];
     [_lyricsRestTimer invalidate];
     _lyricsRestTimer = nil;
     [_displayLink invalidate];
@@ -1814,29 +2064,43 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 - (void)handleDismissPan:(UIPanGestureRecognizer *)pan {
     CGPoint tr = [pan translationInView:self.view];
     CGPoint vel = [pan velocityInView:self.view];
-    CGFloat fullRadius = deviceScreenRadius();
-    CGFloat maxH = MAX(1.0, self.view.bounds.size.height);
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        [self stopMorphSpring];
+        if (!SGRReduceMotion() && !_morphActive) {
+            if ([self beginMorphInView:self.view]) {
+                [self applyMorphProgress:1.0];
+            }
+        }
+        return;
+    }
+
+    if (!_morphActive) {
+        CGFloat maxH = MAX(1.0, self.view.bounds.size.height);
+        if (pan.state == UIGestureRecognizerStateChanged) {
+            CGFloat dy = tr.y < 0 ? -((-tr.y * 0.25) / (1.0 + (-tr.y / 160.0))) : tr.y;
+            _sheet.transform = CGAffineTransformMakeTranslation(0, dy);
+        } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+            if (pan.state == UIGestureRecognizerStateEnded && (tr.y > maxH * 0.25 || vel.y > 700.0)) {
+                [self dismissSelf];
+            } else {
+                SGRAnimate(SGRMotionLayout, ^{ self->_sheet.transform = CGAffineTransformIdentity; }, nil);
+            }
+        }
+        return;
+    }
+
+    CGFloat restY = MAX(200.0, CGRectGetMinY(_morphCard));
     if (pan.state == UIGestureRecognizerStateChanged) {
-        CGFloat dy = tr.y < 0 ? -((-tr.y * 0.35) / (1.0 + (-tr.y / 200.0))) : tr.y;
-        CGFloat prog = MAX(0.0, MIN(1.0, dy / 340.0));
-        CGFloat s = 1.0 - prog * 0.06;
-        _sheet.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(s, s), CGAffineTransformMakeTranslation(0, dy));
-        _sheet.layer.cornerRadius = dy > 4 ? fullRadius * MAX(0.35, prog) : 0;
-        _backdropDim.alpha = 0.55 * (1.0 - MAX(0.0, MIN(1.0, dy / (maxH * 0.6))));
+        CGFloat dy = tr.y < 0 ? 0.0 : tr.y;
+        CGFloat t = MIN(1.0, MAX(0.0, 1.0 - dy / restY));
+        [self applyMorphProgress:t];
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
         CGFloat projectedY = (tr.y < 0 ? 0.0 : tr.y) + (vel.y / 1000.0) * 0.998 / 0.002;
-        if (pan.state == UIGestureRecognizerStateEnded && (projectedY > maxH * 0.28 || vel.y > 700.0)) {
-            [self dismissSelf];
+        CGFloat vProg = MAX(-12.0, MIN(12.0, -vel.y / restY));
+        if (pan.state == UIGestureRecognizerStateEnded && (projectedY > restY * 0.26 || vel.y > 650.0)) {
+            [self runMorphSpringTo:0.0 velocity:vProg dismissOnSettle:YES];
         } else {
-            CGFloat dy = tr.y < 0 ? -((-tr.y * 0.35) / (1.0 + (-tr.y / 200.0))) : tr.y;
-            CGFloat normV = fabs(dy) > 1.0 ? MAX(-8.0, MIN(8.0, -vel.y / dy)) : 0.0;
-            [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:normV
-                                options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
-                             animations:^{
-                self->_sheet.transform = CGAffineTransformIdentity;
-                self->_sheet.layer.cornerRadius = 0;
-                self->_backdropDim.alpha = 0.55;
-            } completion:nil];
+            [self runMorphSpringTo:1.0 velocity:vProg dismissOnSettle:NO];
         }
     }
 }
@@ -1865,125 +2129,39 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
         [ctx completeTransition:NO];
         return;
     }
-    CGFloat fullR = deviceScreenRadius();
 
     if (_presenting) {
         [container addSubview:self.view];
         self.view.frame = container.bounds;
         [self.view layoutIfNeeded];
 
-        CGFloat cardR = kCardRadius;
-        CGRect card = SGRYouTubeBarCardFrameIn(container, &cardR);
-        CGRect barArt = SGRYouTubeBarArtworkFrameIn(container);
-        UIImage *art = [self currentArtworkImage];
-        if (CGRectIsNull(card) || CGRectIsEmpty(card) || SGRReduceMotion()) {
-            _backdropDim.alpha = 0;
-            _sheet.frame = container.bounds;
-            _sheet.layer.cornerRadius = 0;
-            _sheet.alpha = 0;
-            [UIView animateWithDuration:0.24 animations:^{
-                self->_backdropDim.alpha = 0.55;
-                self->_sheet.alpha = 1;
-            } completion:^(BOOL f) {
-                self->_presenting = NO;
-                [ctx completeTransition:!ctx.transitionWasCancelled];
-            }];
+        if (!SGRReduceMotion() && [self beginMorphInView:container]) {
+            _activeTransitionCtx = ctx;
+            [self applyMorphProgress:0.0];
+            [self runMorphSpringTo:1.0 velocity:0.0 dismissOnSettle:NO];
             return;
         }
 
-        CGRect endFrame = container.bounds;
-        CGFloat sx = endFrame.size.width > 0 ? card.size.width / endFrame.size.width : 1.0;
-        CGFloat sy = endFrame.size.height > 0 ? card.size.height / endFrame.size.height : 1.0;
-        CGFloat s = MIN(sx, sy);
-
-        _backdropDim.alpha = 0.0;
-        _sheet.frame = endFrame;
-        _sheet.layer.cornerRadius = cardR / MAX(0.1, s);
-        _sheet.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(s, s),
-                                                   CGAffineTransformMakeTranslation(CGRectGetMidX(card) - CGRectGetMidX(endFrame),
-                                                                                    CGRectGetMidY(card) - CGRectGetMidY(endFrame)));
+        _sheet.frame = container.bounds;
         _sheet.alpha = 0.0;
-
-        UIImageView *flyingArt = nil;
-        CGRect targetArt = [self stageArtworkFrameInView:container];
-        if (art && !CGRectIsNull(barArt) && !CGRectIsNull(targetArt)) {
-            flyingArt = [[UIImageView alloc] initWithImage:art];
-            flyingArt.contentMode = UIViewContentModeScaleAspectFill;
-            flyingArt.clipsToBounds = YES;
-            flyingArt.layer.cornerCurve = kCACornerCurveContinuous;
-            flyingArt.layer.cornerRadius = barArt.size.width * 0.5;
-            flyingArt.frame = barArt;
-            [container addSubview:flyingArt];
-            _coverArtwork.alpha = 0.0;
-        }
-
-        [UIView animateWithDuration:0.44 delay:0 usingSpringWithDamping:0.90 initialSpringVelocity:0.4
-                            options:UIViewAnimationOptionAllowUserInteraction
-                         animations:^{
-            self->_backdropDim.alpha = 0.55;
-            self->_sheet.transform = CGAffineTransformIdentity;
-            self->_sheet.layer.cornerRadius = fullR;
+        [UIView animateWithDuration:0.20 animations:^{
             self->_sheet.alpha = 1.0;
-            if (flyingArt) {
-                flyingArt.frame = targetArt;
-                flyingArt.layer.cornerRadius = (self->_stageMode == SGRYTStageCover) ? SGRRadiusArtwork : kVideoRadius;
-                flyingArt.alpha = (self->_stageMode == SGRYTStageCover) ? 1.0 : 0.0;
-            }
-        } completion:^(BOOL finished) {
-            [flyingArt removeFromSuperview];
-            self->_coverArtwork.alpha = 1.0;
-            self->_sheet.layer.cornerRadius = 0.0;
+        } completion:^(BOOL f) {
             self->_presenting = NO;
             [ctx completeTransition:!ctx.transitionWasCancelled];
         }];
     } else {
-        CGFloat cardR = kCardRadius;
-        CGRect card = SGRYouTubeBarCardFrameIn(container, &cardR);
-        CGRect barArt = SGRYouTubeBarArtworkFrameIn(container);
-        CGRect startFrame = container.bounds;
-        UIImage *art = [self currentArtworkImage];
-        if (CGRectIsNull(card) || CGRectIsEmpty(card) || SGRReduceMotion()) {
-            [UIView animateWithDuration:0.24 animations:^{
-                self->_backdropDim.alpha = 0.0;
-                self->_sheet.transform = CGAffineTransformMakeTranslation(0, startFrame.size.height);
-                self->_sheet.alpha = 0.0;
-            } completion:^(BOOL f) {
-                [self.view removeFromSuperview];
-                [ctx completeTransition:YES];
-            }];
+        if (!SGRReduceMotion() && [self beginMorphInView:container]) {
+            _activeTransitionCtx = ctx;
+            [self applyMorphProgress:1.0];
+            [self runMorphSpringTo:0.0 velocity:0.0 dismissOnSettle:NO];
             return;
         }
 
-        UIImageView *flyingArt = nil;
-        CGRect srcArt = [self stageArtworkFrameInView:container];
-        if (art && !CGRectIsNull(srcArt) && !CGRectIsNull(barArt) && _stageMode == SGRYTStageCover) {
-            flyingArt = [[UIImageView alloc] initWithImage:art];
-            flyingArt.contentMode = UIViewContentModeScaleAspectFill;
-            flyingArt.clipsToBounds = YES;
-            flyingArt.layer.cornerCurve = kCACornerCurveContinuous;
-            flyingArt.layer.cornerRadius = SGRRadiusArtwork;
-            flyingArt.frame = srcArt;
-            [container addSubview:flyingArt];
-            _coverArtwork.alpha = 0.0;
-        }
-
-        CGFloat s = startFrame.size.width > 0 ? card.size.width / startFrame.size.width : 0.9;
-        _sheet.layer.cornerRadius = fullR;
-        [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.94 initialSpringVelocity:0.2
-                            options:UIViewAnimationOptionAllowUserInteraction
-                         animations:^{
-            self->_backdropDim.alpha = 0.0;
-            self->_sheet.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(s, s),
-                                                             CGAffineTransformMakeTranslation(CGRectGetMidX(card) - CGRectGetMidX(startFrame),
-                                                                                              CGRectGetMidY(card) - CGRectGetMidY(startFrame)));
-            self->_sheet.layer.cornerRadius = cardR / MAX(0.1, s);
+        [UIView animateWithDuration:0.22 animations:^{
+            self->_sheet.transform = CGAffineTransformMakeTranslation(0, container.bounds.size.height);
             self->_sheet.alpha = 0.0;
-            if (flyingArt) {
-                flyingArt.frame = barArt;
-                flyingArt.layer.cornerRadius = barArt.size.width * 0.5;
-            }
-        } completion:^(BOOL finished) {
-            [flyingArt removeFromSuperview];
+        } completion:^(BOOL f) {
             [self.view removeFromSuperview];
             [ctx completeTransition:YES];
         }];
@@ -2075,9 +2253,9 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    if (_morphActive) return;
     CGRect b = self.view.bounds;
     if (CGRectIsEmpty(b)) return;
-    _backdropDim.frame = b;
     _sheet.frame = b;
     _field.frame = b;
     if (_visualiser) _visualiser.frame = b;
@@ -2236,6 +2414,7 @@ static void syncYouTubeMiniBar(void) {
             barChildView.userInteractionEnabled = NO;
         }
         SGRYouTubeBarCard *card = barCardIn(containerView);
+        card.usesHostGlass = YES;
         card.layer.cornerRadius = radius;
         if (card.superview != containerView) [containerView addSubview:card];
         [containerView bringSubviewToFront:card];
@@ -2261,6 +2440,7 @@ static void syncYouTubeMiniBar(void) {
     if (!sg_floatingBarCard) {
         sg_floatingBarCard = [[SGRYouTubeBarCard alloc] initWithFrame:CGRectZero];
     }
+    sg_floatingBarCard.usesHostGlass = NO;
 
     CGRect target = CGRectNull;
     if (SGRTabBarMinimized()) {

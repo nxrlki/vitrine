@@ -1,4 +1,5 @@
 #import "Core/SGCore.h"
+#import "Shared/LyricsSources/LyricsSources.h"
 #import "SGYouTube.h"
 #import <JavaScriptCore/JavaScriptCore.h>
 #import <Network/Network.h>
@@ -1203,15 +1204,54 @@ static NSString *stripBracketNoise(NSString *raw) {
     dispatch_once(&once, ^{
         re = [NSRegularExpression regularExpressionWithPattern:
               @"\\[(?:Official|MV|PV|Music\\s*Video|Official\\s*(?:Music\\s*)?Video|Official\\s*Audio|Lyric(?:s)?(?:\\s*Video)?|4K|HD)[^\\]]*\\]|"
-              @"\\((?:Official|MV|PV|Music\\s*Video|Official\\s*(?:Music\\s*)?Video|Official\\s*Audio|Lyric(?:s)?(?:\\s*Video)?|4K|HD)[^)]*\\)"
+              @"\\((?:Official|MV|PV|Music\\s*Video|Official\\s*(?:Music\\s*)?Video|Official\\s*Audio|Lyric(?:s)?(?:\\s*Video)?|4K|HD)[^)]*\\)|"
+              @"【(?:Official|MV|PV|Music\\s*Video|Official\\s*(?:Music\\s*)?Video|Official\\s*Audio|Lyric(?:s)?|4K|HD|オリジナル(?:MV)?|歌ってみた|Full)[^】]*】"
               options:NSRegularExpressionCaseInsensitive error:nil];
     });
     NSString *s = [re stringByReplacingMatchesInString:raw options:0 range:NSMakeRange(0, raw.length) withTemplate:@""];
     return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
+static BOOL isYTNoiseTag(NSString *s) {
+    NSString *low = [[s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    if (!low.length) return YES;
+    static NSSet<NSString *> *exactTags;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        exactTags = [NSSet setWithArray:@[
+            @"mv", @"pv", @"official", @"official mv", @"official pv", @"official video",
+            @"official music video", @"official audio", @"official lyric video", @"music video",
+            @"lyric video", @"lyrics", @"audio", @"4k", @"hd", @"hq", @"full", @"short",
+            @"tv size", @"live", @"cover", @"sub", @"eng", @"jp", @"original",
+            @"オリジナル", @"歌ってみた"
+        ]];
+    });
+    if ([exactTags containsObject:low]) return YES;
+    for (NSString *kw in @[@"official music video", @"official video", @"official mv", @"official audio", @"music video", @"lyric video"]) {
+        if ([low containsString:kw]) return YES;
+    }
+    return NO;
+}
+
+static BOOL isYTPipeMetaSuffix(NSString *s) {
+    NSString *low = [[s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    if (isYTNoiseTag(low)) return YES;
+    for (NSString *kw in @[@"official", @"music video", @"lyric", @"mv", @"pv", @"audio", @"anime", @"theme", @"opening", @"ending", @"ost", @"live", @"cover", @"ver."]) {
+        if ([low containsString:kw]) return YES;
+    }
+    return NO;
+}
+
+static BOOL ytTextMatchesArtist(NSString *candidate, NSString *fallbackArtist) {
+    if (!candidate.length || !fallbackArtist.length) return NO;
+    NSString *fc = SGLyricsFoldedText(candidate);
+    NSString *fa = SGLyricsFoldedText(fallbackArtist);
+    if (fc.length < 2 || fa.length < 2) return NO;
+    return [fc isEqualToString:fa] || [fc containsString:fa] || [fa containsString:fc];
+}
+
 void SGYouTubeParseTitleAndArtist(NSString *rawTitle, NSString *channelName, NSString **outTitle, NSString **outArtist) {
-    NSString *raw = [rawTitle stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *raw = stripBracketNoise([rawTitle stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"");
     NSString *fallbackArtist = cleanChannelArtist(channelName);
     NSString *artist = nil;
     NSString *title = nil;
@@ -1227,32 +1267,74 @@ void SGYouTubeParseTitleAndArtist(NSString *rawTitle, NSString *channelName, NSS
     NSRange bracketClose = bracketOpen.location == 0 ? [raw rangeOfString:@"】"] : NSMakeRange(NSNotFound, 0);
 
     if (jpQuoteOpen.location != NSNotFound && jpQuoteClose.location != NSNotFound && jpQuoteClose.location > NSMaxRange(jpQuoteOpen)) {
-        title = [raw substringWithRange:NSMakeRange(NSMaxRange(jpQuoteOpen), jpQuoteClose.location - NSMaxRange(jpQuoteOpen))];
-        NSString *prefix = [[raw substringToIndex:jpQuoteOpen.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (prefix.length) {
+        NSString *inner = [raw substringWithRange:NSMakeRange(NSMaxRange(jpQuoteOpen), jpQuoteClose.location - NSMaxRange(jpQuoteOpen))];
+        if (!isYTNoiseTag(inner)) {
+            title = inner;
+            NSString *prefix = [[raw substringToIndex:jpQuoteOpen.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             prefix = [prefix stringByReplacingOccurrencesOfString:@"【" withString:@""];
             prefix = [prefix stringByReplacingOccurrencesOfString:@"】" withString:@""];
             prefix = [prefix stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (prefix.length) artist = prefix;
+            if (prefix.length && !isYTNoiseTag(prefix)) artist = prefix;
         }
     } else if (bracketOpen.location == 0 && bracketClose.location != NSNotFound && NSMaxRange(bracketClose) < raw.length) {
-        artist = [[raw substringWithRange:NSMakeRange(1, bracketClose.location - 1)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        title = [[raw substringFromIndex:NSMaxRange(bracketClose)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *prefix = [[raw substringWithRange:NSMakeRange(1, bracketClose.location - 1)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *rest = [[raw substringFromIndex:NSMaxRange(bracketClose)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!isYTNoiseTag(prefix) && rest.length) {
+            artist = prefix;
+            title = rest;
+        } else if (rest.length) {
+            title = rest;
+        }
     }
 
-    // 2. Strip trailing MV/Official tags before checking "Artist - Title"
+    // 2. Clean trailing "| Official Video" / "- Official MV" tags and resolve "Artist - Title" vs "Title - Artist"
     if (!title.length) {
-        NSString *cleaned = stripBracketNoise(raw);
-        for (NSString *sep in @[@" - ", @" – ", @" — ", @" | "]) {
-            NSRange r = [cleaned rangeOfString:sep];
-            if (r.location != NSNotFound && r.location > 0 && NSMaxRange(r) < cleaned.length) {
+        NSString *cleaned = raw;
+        NSRange pipeRange = [cleaned rangeOfString:@" | "];
+        if (pipeRange.location != NSNotFound && pipeRange.location > 0 && NSMaxRange(pipeRange) < cleaned.length) {
+            NSString *pLeft = [[cleaned substringToIndex:pipeRange.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            NSString *pRight = [[cleaned substringFromIndex:NSMaxRange(pipeRange)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (ytTextMatchesArtist(pRight, fallbackArtist) && !ytTextMatchesArtist(pLeft, fallbackArtist)) {
+                title = pLeft;
+                artist = pRight;
+            } else if (ytTextMatchesArtist(pLeft, fallbackArtist) && !ytTextMatchesArtist(pRight, fallbackArtist) && !isYTPipeMetaSuffix(pRight)) {
+                artist = pLeft;
+                title = pRight;
+            } else if (isYTPipeMetaSuffix(pRight)) {
+                cleaned = pLeft;
+            }
+        }
+        if (!title.length) {
+            for (NSString *sep in @[@" - ", @" – ", @" — ", @" / "]) {
+                NSRange r = [cleaned rangeOfString:sep];
+                if (r.location == NSNotFound || r.location == 0 || NSMaxRange(r) >= cleaned.length) continue;
                 NSString *lhs = [[cleaned substringToIndex:r.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 NSString *rhs = [[cleaned substringFromIndex:NSMaxRange(r)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-                if (lhs.length && rhs.length) {
+                if (!lhs.length || !rhs.length) continue;
+
+                BOOL lhsIsChannel = ytTextMatchesArtist(lhs, fallbackArtist);
+                BOOL rhsIsChannel = ytTextMatchesArtist(rhs, fallbackArtist);
+                if (rhsIsChannel && !lhsIsChannel) {
+                    title = lhs;
+                    artist = rhs;
+                } else if (lhsIsChannel && !rhsIsChannel) {
                     artist = lhs;
                     title = rhs;
-                    break;
+                } else if (isYTNoiseTag(rhs)) {
+                    title = lhs;
+                } else if ([sep isEqualToString:@" / "]) {
+                    NSString *rhsLow = rhs.lowercaseString;
+                    if ([rhsLow containsString:@"feat"] || [rhsLow containsString:@"cv"] || [rhsLow containsString:@"vocal"] || [rhsLow containsString:@"cover"]) {
+                        title = lhs;
+                        artist = rhs;
+                    } else {
+                        title = cleaned;
+                    }
+                } else {
+                    artist = lhs;
+                    title = rhs;
                 }
+                break;
             }
         }
         if (!title.length) title = cleaned.length ? cleaned : raw;
@@ -1261,9 +1343,9 @@ void SGYouTubeParseTitleAndArtist(NSString *rawTitle, NSString *channelName, NSS
     }
 
     title = [title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!artist.length || [artist.lowercaseString hasPrefix:@"official"]) artist = fallbackArtist;
-    if (outTitle) *outTitle = title.length ? title : raw;
-    if (outArtist) *outArtist = artist ?: @"YouTube";
+    if (!artist.length || isYTNoiseTag(artist)) artist = fallbackArtist;
+    if (outTitle) *outTitle = title.length ? title : (rawTitle ?: @"");
+    if (outArtist) *outArtist = artist.length ? artist : @"YouTube";
 }
 
 static UIImage *cropBlackBarsIfLetterboxed(UIImage *img) {

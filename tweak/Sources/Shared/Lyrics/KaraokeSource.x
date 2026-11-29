@@ -77,6 +77,10 @@ static void rememberHeaders(NSURLSession *session, NSURLRequest *request) {
     });
 }
 
+NSDictionary<NSString *, NSString *> *SGCurrentSpclientHeaders(void) {
+    return sg_spclientHeaders;
+}
+
 void SGSpclientHeaders(void (^use)(NSDictionary<NSString *, NSString *> *headers)) {
     if (sg_spclientHeaders) {
         use(sg_spclientHeaders);
@@ -88,6 +92,7 @@ void SGSpclientHeaders(void (^use)(NSDictionary<NSString *, NSString *> *headers
 
 static SPTPlayerState *playerState(void);
 static NSString *idOf(SPTPlayerTrack *track);
+static BOOL linesShown(void);
 
 // The track after this one, when the player knows it.
 static SPTPlayerTrack *upNextIn(SPTPlayerState *state) {
@@ -397,8 +402,13 @@ id SGKaraokePlayer(void) {
 }
 
 static SPTPlayerState *playerState(void) {
-    id player = sg_player;
-    return [player respondsToSelector:@selector(state)] ? [(id<SPTPlayer>)player state] : nil;
+    id player = sg_player ?: SGPlayer();
+    SPTPlayerState *state = [player respondsToSelector:@selector(state)] ? [(id<SPTPlayer>)player state] : nil;
+    SPTPlayerState *platform = SGPlayerState();
+    if (platform.track && (!state.track || ![SGURIString(state.track.URI) isEqualToString:SGURIString(platform.track.URI)])) {
+        return platform;
+    }
+    return state ?: platform;
 }
 
 NSString *SGKaraokePlayingTrack(void) {
@@ -492,7 +502,17 @@ static void prefetch(SPTPlayerTrack *track, NSString *trackID, SPTPlayerState *s
     BOOL local = SGLocalFileIs(trackID);
     if (local) dispatch_async(dispatch_get_main_queue(), ^{ SGKaraokeRequestLyrics(trackID); });
     if (!sg_ownSources) return;
-    if (!local) SGLyricsPrefetch(trackID);
+    if (!local) {
+        SGLyricsPrefetch(trackID);
+        if (linesShown()) {
+            NSString *wanted = [trackID copy];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if ([wanted isEqualToString:SGKaraokePlayingTrack()] && !sg_lyrics[wanted] && !SGKaraokeLooking(wanted)) {
+                    SGKaraokeRequestLyrics(wanted);
+                }
+            });
+        }
+    }
     SPTPlayerTrack *next = upNextIn(state);
     NSString *nextID = idOf(next);
     if (!nextID || [nextID isEqualToString:trackID]) return;
@@ -533,8 +553,15 @@ static SGKaraokeTrackWatcher *sg_trackWatcher;
 
 %hook SPTEsperantoPlayer
 - (id)state {
-    if (!sg_player) sg_player = self;
     SPTPlayerState *state = %orig;
+    if (state.track) {
+        SPTPlayerState *platform = SGPlayerState();
+        if (!sg_player || !platform.track || [SGURIString(state.track.URI) isEqualToString:SGURIString(platform.track.URI)]) {
+            sg_player = self;
+        }
+    } else if (!sg_player) {
+        sg_player = self;
+    }
     seen(state);
     return state;
 }

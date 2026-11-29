@@ -121,6 +121,27 @@ void SGYouTubeClearCache(void) {
     SGYouTubeLog(@"cleared MV match cache");
 }
 
+NSString *SGYouTubeLookupSpotifyTrackIDForVideo(NSString *videoID) {
+    if (!videoID.length) return nil;
+    NSString *foundTrackID = nil;
+    os_unfair_lock_lock(&sg_cacheLock);
+    loadCacheLocked();
+    for (NSString *uri in sg_diskCache) {
+        NSDictionary *d = sg_diskCache[uri];
+        if (![d isKindOfClass:NSDictionary.class]) continue;
+        if (![d[@"videoID"] isEqualToString:videoID]) continue;
+        if ([uri hasPrefix:@"spotify:track:"] && uri.length > @"spotify:track:".length) {
+            NSString *tid = [uri substringFromIndex:@"spotify:track:".length];
+            if (tid.length == 22) {
+                foundTrackID = tid;
+                break;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&sg_cacheLock);
+    return foundTrackID;
+}
+
 #pragma mark - Scoring & Normalization
 
 NSString *SGYouTubeCleanQueryTitle(NSString *rawTitle) {

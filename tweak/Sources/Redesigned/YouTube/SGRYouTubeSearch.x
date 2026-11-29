@@ -590,11 +590,14 @@ static void layoutBrowseSearchButton(UIView *root) {
 
 #pragma mark - Unified Spotify | YouTube Toggle in Search Results Header
 
+static char kSearchInsetDeltaKey, kSearchOrigYKey, kSearchHostWatchedKey;
+static const CGFloat kScopeBandHeight = 44.0; // 6pt top + 32pt segment + 6pt bottom
+
 @interface SGRHeaderUnifiedState : NSObject
 @property (nonatomic, weak) UIViewController *headerVC;
-@property (nonatomic, strong) UIVisualEffectView *pillGlass;
-@property (nonatomic, strong) UIButton *spotifyTab;
-@property (nonatomic, strong) UIButton *youtubeTab;
+@property (nonatomic, strong) SGRMediaModeSegment *scopeSegment;
+@property (nonatomic, strong) UIView *scopeBackdrop;
+@property (nonatomic, strong) CAGradientLayer *backdropGrad;
 @property (nonatomic, strong) SGRYouTubeSearchResultsView *resultsView;
 @property (nonatomic) BOOL youtubeMode;
 @property (nonatomic, copy) NSString *lastSearchedQuery;
@@ -633,18 +636,10 @@ static NSString *ytExtractQueryFromHeader(UIView *headerView) {
     }
 }
 
-- (void)updateSelectionUI {
-    UIColor *activeBg = [UIColor colorWithWhite:1.0 alpha:0.20];
-    _spotifyTab.backgroundColor = _youtubeMode ? UIColor.clearColor : activeBg;
-    _youtubeTab.backgroundColor = _youtubeMode ? activeBg : UIColor.clearColor;
-    [_spotifyTab setTitleColor:_youtubeMode ? SGRSecondary() : UIColor.whiteColor forState:UIControlStateNormal];
-    [_youtubeTab setTitleColor:_youtubeMode ? UIColor.whiteColor : SGRSecondary() forState:UIControlStateNormal];
-}
-
 - (void)spotifyTapped {
     if (!_youtubeMode) return;
     _youtubeMode = NO;
-    [self updateSelectionUI];
+    [_scopeSegment setSelectedIndex:0 animated:YES];
     SGRAnimate(SGRMotionRespond, ^{
         self.resultsView.alpha = 0.0;
     }, ^(BOOL finished) {
@@ -655,7 +650,7 @@ static NSString *ytExtractQueryFromHeader(UIView *headerView) {
 - (void)youtubeTapped {
     if (!_youtubeMode) {
         _youtubeMode = YES;
-        [self updateSelectionUI];
+        [_scopeSegment setSelectedIndex:1 animated:YES];
         _resultsView.hidden = NO;
         _resultsView.alpha = 0.0;
         SGRAnimate(SGRMotionRespond, ^{
@@ -694,6 +689,54 @@ static NSString *ytExtractQueryFromHeader(UIView *headerView) {
 
 @end
 
+static void adjustSearchContentInHost(UIView *hostView, UIView *headerView,
+                                      UIView *scopeBackdrop, UIView *scopeSegment, UIView *resultsView,
+                                      CGFloat headerBottom, CGFloat bandHeight) {
+    CGFloat hostH = hostView.bounds.size.height;
+    for (UIView *sub in hostView.subviews) {
+        if (sub == headerView || sub == scopeBackdrop || sub == scopeSegment || sub == resultsView) continue;
+        if (sub.frame.origin.y >= headerBottom - 6.0 && sub.bounds.size.height > 120.0) {
+            NSNumber *origY = objc_getAssociatedObject(sub, &kSearchOrigYKey);
+            if (!origY) {
+                origY = @(sub.frame.origin.y);
+                objc_setAssociatedObject(sub, &kSearchOrigYKey, origY, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            CGFloat targetY = origY.doubleValue + bandHeight;
+            CGFloat targetH = MAX(0.0, hostH - targetY);
+            if (fabs(sub.frame.origin.y - targetY) > 0.5 || fabs(sub.frame.size.height - targetH) > 0.5) {
+                sub.frame = CGRectMake(sub.frame.origin.x, targetY, sub.frame.size.width, targetH);
+            }
+            continue;
+        }
+        SGForEachView(sub, ^(UIView *v) {
+            if (![v isKindOfClass:UIScrollView.class]) return;
+            UIScrollView *sv = (UIScrollView *)v;
+            if (sv.bounds.size.height < 120.0 || [sv isDescendantOfView:headerView]) return;
+            if (sv.contentSize.width > sv.bounds.size.width + 20.0 && sv.contentSize.height <= sv.bounds.size.height) return;
+
+            NSNumber *applied = objc_getAssociatedObject(sv, &kSearchInsetDeltaKey);
+            CGFloat prevDelta = applied ? applied.doubleValue : 0.0;
+            BOOL spotifyResetInset = (bandHeight > 0.5 && prevDelta > 0.5 && sv.contentInset.top < headerBottom + bandHeight * 0.5);
+
+            if (fabs(prevDelta - bandHeight) > 0.5 || spotifyResetInset) {
+                CGFloat baseTop = spotifyResetInset ? sv.contentInset.top : (sv.contentInset.top - prevDelta);
+                CGFloat newTop = baseTop + bandHeight;
+                BOOL wasAtTop = (!sv.isDragging && !sv.isDecelerating && sv.contentOffset.y <= -sv.contentInset.top + 8.0);
+                objc_setAssociatedObject(sv, &kSearchInsetDeltaKey, @(bandHeight), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                UIEdgeInsets ins = sv.contentInset;
+                ins.top = newTop;
+                sv.contentInset = ins;
+                UIEdgeInsets ind = sv.verticalScrollIndicatorInsets;
+                ind.top = newTop;
+                sv.verticalScrollIndicatorInsets = ind;
+                if (wasAtTop) {
+                    sv.contentOffset = CGPointMake(sv.contentOffset.x, -newTop);
+                }
+            }
+        });
+    }
+}
+
 static void layoutUnifiedHeader(UIViewController *headerVC) {
     UIView *headerView = headerVC.viewIfLoaded;
     UIView *hostView = headerVC.parentViewController.viewIfLoaded;
@@ -702,9 +745,13 @@ static void layoutUnifiedHeader(UIViewController *headerVC) {
     SGRHeaderUnifiedState *state = objc_getAssociatedObject(headerVC, &kHeaderStateKey);
     if (!SGEnabled(SGKeyYouTubeEnabled)) {
         if (state) {
-            state.pillGlass.hidden = YES;
+            state.scopeSegment.hidden = YES;
+            state.scopeBackdrop.hidden = YES;
             state.resultsView.hidden = YES;
             state.youtubeMode = NO;
+            CGRect headerFrame = [headerView.superview convertRect:headerView.frame toView:hostView];
+            adjustSearchContentInHost(hostView, headerView, state.scopeBackdrop, state.scopeSegment, state.resultsView,
+                                      CGRectGetMaxY(headerFrame), 0.0);
         }
         return;
     }
@@ -713,32 +760,29 @@ static void layoutUnifiedHeader(UIViewController *headerVC) {
         state = [SGRHeaderUnifiedState new];
         state.headerVC = headerVC;
 
-        UIVisualEffectView *pill = [[UIVisualEffectView alloc] initWithEffect:SGGlassEffect()];
-        pill.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-        pill.layer.cornerRadius = 17;
-        pill.layer.cornerCurve = kCACornerCurveContinuous;
-        pill.layer.masksToBounds = YES;
-        state.pillGlass = pill;
+        UIView *backdrop = [UIView new];
+        backdrop.userInteractionEnabled = NO;
+        CAGradientLayer *grad = [CAGradientLayer layer];
+        grad.colors = @[
+            (id)UIColor.blackColor.CGColor,
+            (id)UIColor.blackColor.CGColor,
+            (id)[UIColor.blackColor colorWithAlphaComponent:0.0].CGColor,
+        ];
+        grad.locations = @[@0.0, @0.84, @1.0];
+        [backdrop.layer addSublayer:grad];
+        state.scopeBackdrop = backdrop;
+        state.backdropGrad = grad;
+        [hostView addSubview:backdrop];
 
-        UIButton *spBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [spBtn setTitle:@"Spotify" forState:UIControlStateNormal];
-        spBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        spBtn.layer.cornerRadius = 14;
-        spBtn.layer.cornerCurve = kCACornerCurveContinuous;
-        [spBtn addTarget:state action:@selector(spotifyTapped) forControlEvents:UIControlEventTouchUpInside];
-        state.spotifyTab = spBtn;
-
-        UIButton *ytBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [ytBtn setTitle:@"YouTube" forState:UIControlStateNormal];
-        ytBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        ytBtn.layer.cornerRadius = 14;
-        ytBtn.layer.cornerCurve = kCACornerCurveContinuous;
-        [ytBtn addTarget:state action:@selector(youtubeTapped) forControlEvents:UIControlEventTouchUpInside];
-        state.youtubeTab = ytBtn;
-
-        [pill.contentView addSubview:spBtn];
-        [pill.contentView addSubview:ytBtn];
-        [hostView addSubview:pill];
+        __weak SGRHeaderUnifiedState *weakStateForSeg = state;
+        SGRMediaModeSegment *seg = [[SGRMediaModeSegment alloc] initWithLeftTitle:@"Spotify" rightTitle:@"YouTube" width:176.0];
+        seg.selectedIndex = 0;
+        seg.onSelect = ^(NSInteger idx) {
+            if (idx == 1) [weakStateForSeg youtubeTapped];
+            else [weakStateForSeg spotifyTapped];
+        };
+        state.scopeSegment = seg;
+        [hostView addSubview:seg];
 
         SGRYouTubeSearchResultsView *results = [SGRYouTubeSearchResultsView new];
         results.hidden = YES;
@@ -750,14 +794,14 @@ static void layoutUnifiedHeader(UIViewController *headerVC) {
         state.resultsView = results;
         [hostView addSubview:results];
 
-        [state updateSelectionUI];
-
         __weak SGRHeaderUnifiedState *weakState = state;
         void (^textChanged)(NSNotification *) = ^(NSNotification *note) {
             UIView *inputView = [note.object isKindOfClass:UIView.class] ? (UIView *)note.object : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 SGRHeaderUnifiedState *s = weakState;
-                if (!s || !s.youtubeMode) return;
+                if (!s) return;
+                layoutUnifiedHeader(s.headerVC);
+                if (!s.youtubeMode) return;
                 UIView *hv = s.headerVC.viewIfLoaded;
                 if (hv && inputView && !SGIsInside(inputView, hv)) return;
                 [s triggerSearchImmediate:NO];
@@ -768,35 +812,71 @@ static void layoutUnifiedHeader(UIViewController *headerVC) {
         state.textObserver = obs1;
         objc_setAssociatedObject(state, &kObs2Key, obs2, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
+        if (!objc_getAssociatedObject(hostView, &kSearchHostWatchedKey)) {
+            objc_setAssociatedObject(hostView, &kSearchHostWatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            __weak UIViewController *weakHVC = headerVC;
+            SGRObserveLayout(hostView, ^(UIView *laidOut) {
+                UIViewController *strongHVC = weakHVC;
+                if (strongHVC) layoutUnifiedHeader(strongHVC);
+            });
+        }
+
         objc_setAssociatedObject(headerVC, &kHeaderStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
-    state.pillGlass.hidden = NO;
+    state.scopeSegment.hidden = NO;
+    state.scopeBackdrop.hidden = NO;
+
     CGRect headerFrame = [headerView.superview convertRect:headerView.frame toView:hostView];
-    CGFloat pillW = 200;
-    CGFloat pillH = 34;
-    CGFloat pillY = CGRectGetMaxY(headerFrame) + 6;
-    CGRect pillFrame = CGRectMake(round((hostView.bounds.size.width - pillW) / 2.0), pillY, pillW, pillH);
-    if (!CGRectEqualToRect(state.pillGlass.frame, pillFrame)) {
-        state.pillGlass.frame = pillFrame;
-        state.spotifyTab.frame = CGRectMake(3, 3, (pillW - 8) / 2.0, pillH - 6);
-        state.youtubeTab.frame = CGRectMake(CGRectGetMaxX(state.spotifyTab.frame) + 2, 3, (pillW - 8) / 2.0, pillH - 6);
+    CGFloat headerBottom = CGRectGetMaxY(headerFrame);
+    CGFloat segH = 32.0;
+    CGFloat segW = 176.0;
+    CGFloat segY = headerBottom + 6.0;
+    CGRect segFrame = CGRectMake(round((hostView.bounds.size.width - segW) * 0.5), segY, segW, segH);
+    if (!CGRectEqualToRect(state.scopeSegment.frame, segFrame)) {
+        state.scopeSegment.frame = segFrame;
     }
 
-    CGFloat resY = CGRectGetMaxY(pillFrame) + 8;
-    CGRect resFrame = CGRectMake(0, resY, hostView.bounds.size.width, MAX(0, hostView.bounds.size.height - resY));
+    CGFloat scopeBottom = headerBottom + kScopeBandHeight;
+    CGRect backdropFrame = CGRectMake(0, 0, hostView.bounds.size.width, scopeBottom + 8.0);
+    if (!CGRectEqualToRect(state.scopeBackdrop.frame, backdropFrame)) {
+        state.scopeBackdrop.frame = backdropFrame;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        state.backdropGrad.frame = state.scopeBackdrop.bounds;
+        [CATransaction commit];
+    }
+
+    CGRect resFrame = CGRectMake(0, scopeBottom, hostView.bounds.size.width, MAX(0, hostView.bounds.size.height - scopeBottom));
     if (!CGRectEqualToRect(state.resultsView.frame, resFrame)) {
         state.resultsView.frame = resFrame;
     }
 
-    [hostView bringSubviewToFront:state.resultsView];
-    [hostView bringSubviewToFront:state.pillGlass];
+    adjustSearchContentInHost(hostView, headerView, state.scopeBackdrop, state.scopeSegment, state.resultsView,
+                              headerBottom, kScopeBandHeight);
+
+    [hostView bringSubviewToFront:state.scopeBackdrop];
+    if (state.youtubeMode) [hostView bringSubviewToFront:state.resultsView];
+    [hostView bringSubviewToFront:headerView];
+    [hostView bringSubviewToFront:state.scopeSegment];
 }
 
 %hook _TtC18Search_FeatureImpl20HeaderViewController
 - (void)viewDidLayoutSubviews {
     %orig;
     layoutUnifiedHeader((UIViewController *)self);
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    __weak UIViewController *weakSelf = (UIViewController *)self;
+    layoutUnifiedHeader((UIViewController *)self);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (weakSelf) layoutUnifiedHeader(weakSelf);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (weakSelf) layoutUnifiedHeader(weakSelf);
+    });
 }
 
 - (void)viewWillDisappear:(BOOL)animated {

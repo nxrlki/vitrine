@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <substrate.h>
 #import "Core/SGCore.h"
 #import "Settings/SGPageStyle.h"
 #import "Redesigned/Kit/SGRKit.h"
@@ -65,7 +66,10 @@
     _spinner.color = UIColor.whiteColor;
     _spinner.hidesWhenStopped = YES;
     [self.view addSubview:_spinner];
-    [_spinner startAnimating];
+
+    // Show Liked Songs and any already-known playlists on frame 0 without waiting for network.
+    _allPlaylists = [[SGYouTubePlaylistStore shared] knownPlaylistListSync] ?: @[];
+    [self applyFilter];
 
     __weak typeof(self) weakSelf = self;
     _observer = [NSNotificationCenter.defaultCenter addObserverForName:SGYouTubePlaylistsDidChangeNotification object:nil queue:nil
@@ -79,8 +83,10 @@
         typeof(self) strong = weakSelf;
         if (!strong) return;
         [strong->_spinner stopAnimating];
-        strong->_allPlaylists = playlists ?: @[];
-        [strong applyFilter];
+        if (playlists.count) {
+            strong->_allPlaylists = playlists;
+            [strong applyFilter];
+        }
     }];
 }
 
@@ -224,7 +230,7 @@ void SGRPresentYouTubePlaylistPicker(id candidateObj, UIViewController *presente
 #pragma mark - Playlist & Liked Songs Inline Track Row (Matches PlaylistRows.x 1:1)
 
 static const CGFloat kYTRowHeight = 64.0;
-static char kPageURIKey, kTrackSectionKey, kCellYTStackKey, kEmptyHostKey;
+static char kPageURIKey, kListLayoutInfoKey, kListRowPoolKey, kEmptyHostKey;
 
 @interface SGRYouTubePlaylistRowView : UIControl
 @property (nonatomic, strong) SGYouTubePlaylistEntry *entry;
@@ -343,11 +349,14 @@ static char kPageURIKey, kTrackSectionKey, kCellYTStackKey, kEmptyHostKey;
     UIAction *moveTop = [UIAction actionWithTitle:@"Move to Top" image:[UIImage systemImageNamed:@"arrow.up.to.line"] identifier:nil handler:^(UIAction *a) {
         [store moveEntryWithID:weakSelf.entry.entryID inPlaylist:weakSelf.playlistURI toExtreme:YES];
     }];
+    UIAction *moveBottom = [UIAction actionWithTitle:@"Move to Bottom" image:[UIImage systemImageNamed:@"arrow.down.to.line"] identifier:nil handler:^(UIAction *a) {
+        [store moveEntryWithID:weakSelf.entry.entryID inPlaylist:weakSelf.playlistURI toExtreme:NO];
+    }];
     UIAction *removeAct = [UIAction actionWithTitle:@"Remove from Playlist" image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(UIAction *a) {
         [store removeEntryWithID:weakSelf.entry.entryID fromPlaylist:weakSelf.playlistURI];
     }];
     removeAct.attributes = UIMenuElementAttributesDestructive;
-    UIMenu *reorderMenu = [UIMenu menuWithTitle:@"Position" image:[UIImage systemImageNamed:@"arrow.up.arrow.down"] identifier:nil options:0 children:@[moveUp, moveDown, moveTop]];
+    UIMenu *reorderMenu = [UIMenu menuWithTitle:@"Position" image:[UIImage systemImageNamed:@"arrow.up.arrow.down"] identifier:nil options:0 children:@[moveUp, moveDown, moveTop, moveBottom]];
     _more.menu = [UIMenu menuWithTitle:@"" children:@[playNext, addQueue, addPl, reorderMenu, removeAct]];
 }
 
@@ -371,113 +380,118 @@ static char kPageURIKey, kTrackSectionKey, kCellYTStackKey, kEmptyHostKey;
 
 @end
 
-@interface SGRPlaylistSlotMap : NSObject
+@interface SGRPlaylistSlotPlan : NSObject
 @property (nonatomic, copy) NSString *playlistURI;
 @property (nonatomic, copy) NSArray<NSString *> *spotifyTracks;
-@property (nonatomic, copy) NSArray<SGYouTubePlaylistEntry *> *beforeFirst;
-@property (nonatomic, strong) NSDictionary<NSNumber *, NSArray<SGYouTubePlaylistEntry *> *> *afterIndexMap;
+@property (nonatomic) NSInteger trackSection;
+@property (nonatomic) NSInteger firstTrackItem;
+@property (nonatomic) NSInteger spotifyItemCount;
+@property (nonatomic) NSUInteger totalEntries;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *slotPrefixSums; // size = spotifyItemCount + 2
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableArray<SGYouTubePlaylistEntry *> *> *entriesBySlot;
 @end
-@implementation SGRPlaylistSlotMap
+
+@implementation SGRPlaylistSlotPlan
 @end
 
-static NSString *playlistURIForView(UIView *view) {
-    UIView *page = SGRPlaylistPageOf(view);
-    if (!page) return nil;
-    NSString *cached = objc_getAssociatedObject(page, &kPageURIKey);
-    if (cached.length) return cached;
-
-    UIViewController *headerVC = nil;
-    UIViewController *ftpVC = nil;
-    for (UIResponder *r = page; r; r = r.nextResponder) {
-        if ([r isKindOfClass:UIViewController.class]) {
-            ftpVC = (UIViewController *)r;
-            break;
-        }
+static NSString *uriStringFromVC(UIViewController *vc) {
+    for (NSString *name in @[@"spt_pageURI", @"URI"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (![vc respondsToSelector:sel]) continue;
+        id val = ((id (*)(id, SEL))objc_msgSend)(vc, sel);
+        NSString *str = [val isKindOfClass:NSURL.class] ? ((NSURL *)val).absoluteString : [val isKindOfClass:NSString.class] ? val : nil;
+        if (str.length) return str;
     }
-    if (!headerVC) headerVC = SGRPlaylistHeaderOf(view);
-
-    SEL ctrlSel = NSSelectorFromString(@"headerController");
-    SEL modelSel = NSSelectorFromString(@"defaultHeaderViewModel");
-    SEL typeSel = NSSelectorFromString(@"formatListType");
-    SEL nameSel = NSSelectorFromString(@"playlistName");
-    NSString *resolvedName = nil;
-    if (headerVC && [headerVC respondsToSelector:ctrlSel]) {
-        id ctrl = ((id (*)(id, SEL))objc_msgSend)(headerVC, ctrlSel);
-        id model = [ctrl respondsToSelector:modelSel] ? ((id (*)(id, SEL))objc_msgSend)(ctrl, modelSel) : nil;
-        if ([model respondsToSelector:nameSel]) {
-            id nm = ((id (*)(id, SEL))objc_msgSend)(model, nameSel);
-            if ([nm isKindOfClass:NSString.class]) resolvedName = nm;
-        }
-        if ([model respondsToSelector:typeSel]) {
-            id t = ((id (*)(id, SEL))objc_msgSend)(model, typeSel);
-            if ([t isKindOfClass:NSString.class] && [t isEqualToString:@"liked-songs"]) {
-                objc_setAssociatedObject(page, &kPageURIKey, SGYouTubeLikedSongsURI, OBJC_ASSOCIATION_COPY_NONATOMIC);
-                return SGYouTubeLikedSongsURI;
-            }
-        }
-    }
-
     Class entityPage = NSClassFromString(@"SGEntityPage");
-    NSString *foundURI = nil;
-    if (ftpVC && entityPage && [entityPage respondsToSelector:@selector(playlistURI:)]) {
-        foundURI = [entityPage playlistURI:ftpVC];
-    }
-    if (!foundURI.length && headerVC && entityPage && [entityPage respondsToSelector:@selector(playlistURI:)]) {
-        foundURI = [entityPage playlistURI:headerVC];
-    }
-    if ([foundURI hasPrefix:@"spotify:playlist:"]) {
-        [[SGYouTubePlaylistStore shared] noteKnownPlaylistURI:foundURI name:resolvedName imageURL:nil];
-        objc_setAssociatedObject(page, &kPageURIKey, foundURI, OBJC_ASSOCIATION_COPY_NONATOMIC);
-        return foundURI;
+    if (entityPage && [entityPage respondsToSelector:@selector(playlistURI:)]) {
+        NSString *u = [entityPage playlistURI:vc];
+        if (u.length) return u;
     }
     return nil;
 }
 
-static SGRPlaylistSlotMap *buildSlotMapForPlaylist(NSString *plURI) {
-    if (!plURI.length) return nil;
-    SGYouTubePlaylistStore *store = [SGYouTubePlaylistStore shared];
-    NSArray<SGYouTubePlaylistEntry *> *entries = [store entriesForPlaylist:plURI];
-    if (!entries.count) return nil;
-    NSArray<NSString *> *tracks = [store cachedSpotifyTracksForPlaylist:plURI] ?: @[];
-
-    NSMutableArray<SGYouTubePlaylistEntry *> *beforeFirst = [NSMutableArray array];
-    NSMutableDictionary<NSNumber *, NSMutableArray<SGYouTubePlaylistEntry *> *> *afterMap = [NSMutableDictionary dictionary];
-
-    for (SGYouTubePlaylistEntry *e in entries) {
-        if (!tracks.count) {
-            [beforeFirst addObject:e];
-            continue;
-        }
-        NSInteger resolvedSlot = -1;
-        if (e.anchorTrackURI.length) {
-            NSUInteger idx = [tracks indexOfObject:e.anchorTrackURI];
-            if (idx != NSNotFound) {
-                resolvedSlot = e.anchorBefore ? (NSInteger)idx - 1 : (NSInteger)idx;
+static void inspectHeaderControllerOfVC(UIViewController *vc, NSString **outName, BOOL *outLiked) {
+    SEL ctrlSel = NSSelectorFromString(@"headerController");
+    SEL modelSel = NSSelectorFromString(@"defaultHeaderViewModel");
+    SEL typeSel = NSSelectorFromString(@"formatListType");
+    SEL nameSel = NSSelectorFromString(@"playlistName");
+    NSMutableArray<UIViewController *> *queue = [NSMutableArray array];
+    if (vc) [queue addObject:vc];
+    for (NSUInteger i = 0; i < queue.count; i++) {
+        UIViewController *cur = queue[i];
+        if ([cur respondsToSelector:ctrlSel]) {
+            id ctrl = ((id (*)(id, SEL))objc_msgSend)(cur, ctrlSel);
+            id model = [ctrl respondsToSelector:modelSel] ? ((id (*)(id, SEL))objc_msgSend)(ctrl, modelSel) : nil;
+            if (outName && !*outName && [model respondsToSelector:nameSel]) {
+                id nm = ((id (*)(id, SEL))objc_msgSend)(model, nameSel);
+                if ([nm isKindOfClass:NSString.class] && [nm length]) *outName = nm;
+            }
+            if (outLiked && [model respondsToSelector:typeSel]) {
+                id t = ((id (*)(id, SEL))objc_msgSend)(model, typeSel);
+                if ([t isKindOfClass:NSString.class] && [t isEqualToString:@"liked-songs"]) *outLiked = YES;
             }
         }
-        if (resolvedSlot < -1) {
-            if (e.positionIndex <= 0) resolvedSlot = -1;
-            else resolvedSlot = MIN((NSInteger)tracks.count - 1, e.positionIndex - 1);
-        }
-        if (resolvedSlot < 0) {
-            [beforeFirst addObject:e];
-        } else {
-            NSNumber *k = @(MIN((NSInteger)tracks.count - 1, resolvedSlot));
-            NSMutableArray *bucket = afterMap[k];
-            if (!bucket) {
-                bucket = [NSMutableArray array];
-                afterMap[k] = bucket;
-            }
-            [bucket addObject:e];
-        }
+        if (i == 0) [queue addObjectsFromArray:cur.childViewControllers];
+    }
+}
+
+static NSString *playlistURIForView(UIView *view) {
+    UIView *page = SGRPlaylistPageOf(view);
+    if (!page) return nil;
+
+    UIViewController *pageVC = nil;
+    for (UIResponder *r = page; r; r = r.nextResponder) {
+        if ([r isKindOfClass:UIViewController.class]) { pageVC = (UIViewController *)r; break; }
+    }
+    NSString *resolvedName = nil;
+    BOOL likedSongs = NO;
+    inspectHeaderControllerOfVC(pageVC, &resolvedName, &likedSongs);
+    if (!likedSongs && !resolvedName) {
+        inspectHeaderControllerOfVC(SGRPlaylistHeaderOf(view), &resolvedName, &likedSongs);
     }
 
-    SGRPlaylistSlotMap *map = [SGRPlaylistSlotMap new];
-    map.playlistURI = plURI;
-    map.spotifyTracks = tracks;
-    map.beforeFirst = beforeFirst;
-    map.afterIndexMap = afterMap;
-    return map;
+    NSString *cached = objc_getAssociatedObject(page, &kPageURIKey);
+    if (cached.length) {
+        if (resolvedName.length && [cached hasPrefix:@"spotify:playlist:"]) {
+            [[SGYouTubePlaylistStore shared] noteKnownPlaylistURI:cached name:resolvedName imageURL:nil];
+        }
+        return cached;
+    }
+
+    if (likedSongs) {
+        objc_setAssociatedObject(page, &kPageURIKey, SGYouTubeLikedSongsURI, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        return SGYouTubeLikedSongsURI;
+    }
+
+    for (UIViewController *vc = pageVC; vc; vc = vc.parentViewController) {
+        NSString *u = uriStringFromVC(vc);
+        if (!u.length) continue;
+        if ([u isEqualToString:SGYouTubeLikedSongsURI] || ([u containsString:@":collection"] && ![u containsString:@":artist:"])) {
+            objc_setAssociatedObject(page, &kPageURIKey, SGYouTubeLikedSongsURI, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            return SGYouTubeLikedSongsURI;
+        }
+        if ([u hasPrefix:@"spotify:playlist:"]) {
+            [[SGYouTubePlaylistStore shared] noteKnownPlaylistURI:u name:resolvedName imageURL:nil];
+            objc_setAssociatedObject(page, &kPageURIKey, u, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            return u;
+        }
+    }
+    return nil;
+}
+
+static NSInteger slotForEntry(SGYouTubePlaylistEntry *e, NSArray<NSString *> *tracks, NSInteger itemCount) {
+    if (itemCount <= 0) return 0;
+    NSInteger resolved = -1;
+    if (e.anchorTrackURI.length && tracks.count) {
+        NSUInteger idx = [tracks indexOfObject:e.anchorTrackURI];
+        if (idx != NSNotFound) {
+            resolved = e.anchorBefore ? (NSInteger)idx : (NSInteger)idx + 1;
+        }
+    }
+    if (resolved < 0) {
+        resolved = MAX(0, e.positionIndex);
+    }
+    return MAX(0, MIN(itemCount, resolved));
 }
 
 static void startPlaylistEntry(SGYouTubePlaylistEntry *entry, NSArray<SGYouTubePlaylistEntry *> *following,
@@ -495,92 +509,259 @@ static BOOL isPlaylistTrackCell(UIView *cell) {
     return SGRFindByIdentifier(cell, @"Encore.ListRow", nil) != nil || SGRFindByIdentifier(cell, @"Track.Row", nil) != nil;
 }
 
-static NSInteger trackIndexForCell(UIView *cell, UICollectionView *list) {
-    NSIndexPath *ip = [list indexPathForCell:(UICollectionViewCell *)cell];
-    if (!ip) return -1;
-    UIView *page = SGRPlaylistPageOf(list);
-    NSNumber *trackSection = page ? objc_getAssociatedObject(page, &kTrackSectionKey) : nil;
-    if (!trackSection || ip.section < trackSection.integerValue) {
-        if (page) objc_setAssociatedObject(page, &kTrackSectionKey, @(ip.section), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return ip.item;
+#pragma mark - UICollectionViewLayout Hook (Position-Preserving Gap Opening)
+
+static NSMutableDictionary<NSString *, NSValue *> *sg_origContentSizeIMP;
+static NSMutableDictionary<NSString *, NSValue *> *sg_origElementsIMP;
+static NSMutableDictionary<NSString *, NSValue *> *sg_origItemAttrIMP;
+static __weak UICollectionView *sg_evaluatingList;
+
+static IMP impLookup(NSMutableDictionary<NSString *, NSValue *> *map, Class startCls, IMP hookIMP) {
+    for (Class cls = startCls; cls; cls = class_getSuperclass(cls)) {
+        NSValue *val = map[NSStringFromClass(cls)];
+        if (val && val.pointerValue != (void *)hookIMP) return (IMP)val.pointerValue;
     }
-    if (ip.section == trackSection.integerValue) return ip.item;
-    return -1;
+    return NULL;
 }
 
-static void layoutEmbeddedRowsInCell(UIView *cell) {
-    UIView *page = SGRPlaylistPageOf(cell);
+static CGSize hook_collectionViewContentSize(UICollectionViewLayout *self, SEL _cmd) {
+    IMP orig = impLookup(sg_origContentSizeIMP, self.class, (IMP)hook_collectionViewContentSize);
+    CGSize sz = orig ? ((CGSize (*)(id, SEL))orig)(self, _cmd) : CGSizeZero;
+    UICollectionView *cv = self.collectionView;
+    if (!cv || sg_evaluatingList == cv) return sz;
+    SGRPlaylistSlotPlan *plan = objc_getAssociatedObject(cv, &kListLayoutInfoKey);
+    if (plan.totalEntries > 0) {
+        sz.height += (CGFloat)plan.totalEntries * kYTRowHeight;
+    }
+    return sz;
+}
+
+static UICollectionViewLayoutAttributes *shiftedAttrCopy(UICollectionViewLayoutAttributes *attr, SGRPlaylistSlotPlan *plan) {
+    if (!attr || !plan || plan.totalEntries == 0) return attr;
+    if (attr.representedElementCategory != UICollectionElementCategoryCell) return attr;
+    NSIndexPath *ip = attr.indexPath;
+    if (!ip) return attr;
+
+    CGFloat dy = 0;
+    if (ip.section == plan.trackSection && ip.item >= plan.firstTrackItem) {
+        NSInteger tIdx = ip.item - plan.firstTrackItem;
+        if (tIdx >= 0 && tIdx < (NSInteger)plan.slotPrefixSums.count) {
+            dy = (CGFloat)plan.slotPrefixSums[(NSUInteger)tIdx].integerValue * kYTRowHeight;
+        }
+    } else if (ip.section > plan.trackSection) {
+        dy = (CGFloat)plan.totalEntries * kYTRowHeight;
+    }
+    if (dy <= 0.01) return attr;
+    UICollectionViewLayoutAttributes *copy = [attr copy];
+    copy.frame = CGRectOffset(copy.frame, 0, dy);
+    return copy;
+}
+
+static UICollectionViewLayoutAttributes *hook_layoutAttributesForItem(UICollectionViewLayout *self, SEL _cmd, NSIndexPath *indexPath) {
+    IMP orig = impLookup(sg_origItemAttrIMP, self.class, (IMP)hook_layoutAttributesForItem);
+    UICollectionViewLayoutAttributes *attr = orig ? ((id (*)(id, SEL, id))orig)(self, _cmd, indexPath) : nil;
+    UICollectionView *cv = self.collectionView;
+    if (!cv || sg_evaluatingList == cv) return attr;
+    SGRPlaylistSlotPlan *plan = objc_getAssociatedObject(cv, &kListLayoutInfoKey);
+    return shiftedAttrCopy(attr, plan);
+}
+
+static NSArray<UICollectionViewLayoutAttributes *> *hook_layoutAttributesInRect(UICollectionViewLayout *self, SEL _cmd, CGRect rect) {
+    IMP orig = impLookup(sg_origElementsIMP, self.class, (IMP)hook_layoutAttributesInRect);
+    UICollectionView *cv = self.collectionView;
+    SGRPlaylistSlotPlan *plan = (cv && sg_evaluatingList != cv) ? objc_getAssociatedObject(cv, &kListLayoutInfoKey) : nil;
+    CGRect queryRect = rect;
+    if (plan.totalEntries > 0) {
+        CGFloat pad = (CGFloat)plan.totalEntries * kYTRowHeight + 64.0;
+        queryRect = CGRectMake(rect.origin.x, MAX(-200.0, rect.origin.y - pad), rect.size.width, rect.size.height + pad * 2.0);
+    }
+    NSArray<UICollectionViewLayoutAttributes *> *attrs = orig ? ((id (*)(id, SEL, CGRect))orig)(self, _cmd, queryRect) : nil;
+    if (!plan || plan.totalEntries == 0 || !attrs.count) return attrs;
+    NSMutableArray *shifted = [NSMutableArray arrayWithCapacity:attrs.count];
+    for (UICollectionViewLayoutAttributes *a in attrs) {
+        [shifted addObject:shiftedAttrCopy(a, plan)];
+    }
+    return shifted;
+}
+
+static void ensureLayoutHooksForList(UICollectionView *list) {
+    UICollectionViewLayout *layout = list.collectionViewLayout;
+    if (!layout) return;
+    if (!sg_origContentSizeIMP) sg_origContentSizeIMP = [NSMutableDictionary dictionary];
+    if (!sg_origElementsIMP) sg_origElementsIMP = [NSMutableDictionary dictionary];
+    if (!sg_origItemAttrIMP) sg_origItemAttrIMP = [NSMutableDictionary dictionary];
+
+    Class cls = layout.class;
+    NSString *key = NSStringFromClass(cls);
+    if (sg_origContentSizeIMP[key]) return;
+
+    IMP o1 = NULL, o2 = NULL, o3 = NULL;
+    MSHookMessageEx(cls, @selector(collectionViewContentSize), (IMP)hook_collectionViewContentSize, &o1);
+    MSHookMessageEx(cls, @selector(layoutAttributesForElementsInRect:), (IMP)hook_layoutAttributesInRect, &o2);
+    MSHookMessageEx(cls, @selector(layoutAttributesForItemAtIndexPath:), (IMP)hook_layoutAttributesForItem, &o3);
+    if (o1) sg_origContentSizeIMP[key] = [NSValue valueWithPointer:(void *)o1];
+    if (o2) sg_origElementsIMP[key] = [NSValue valueWithPointer:(void *)o2];
+    if (o3) sg_origItemAttrIMP[key] = [NSValue valueWithPointer:(void *)o3];
+}
+
+static SGRPlaylistSlotPlan *computePlanForList(UICollectionView *list, NSString *plURI) {
+    if (!plURI.length) {
+        objc_setAssociatedObject(list, &kListLayoutInfoKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return nil;
+    }
+    SGYouTubePlaylistStore *store = [SGYouTubePlaylistStore shared];
+    NSArray<SGYouTubePlaylistEntry *> *entries = [store entriesForPlaylist:plURI];
+
+    NSInteger numSections = [list numberOfSections];
+    NSInteger trackSection = 0;
+    NSInteger firstTrackItem = NSIntegerMax;
+
+    // Detect track section & first real track item (skipping collapsed 0pt curation toolbar / chips).
+    for (UICollectionViewCell *c in list.visibleCells) {
+        if (!isPlaylistTrackCell(c)) continue;
+        NSIndexPath *ip = [list indexPathForCell:c];
+        if (!ip) continue;
+        if (ip.section > trackSection && firstTrackItem == NSIntegerMax) trackSection = ip.section;
+        if (ip.section == trackSection && ip.item < firstTrackItem) firstTrackItem = ip.item;
+    }
+    if (firstTrackItem == NSIntegerMax && numSections > 0) {
+        sg_evaluatingList = list;
+        for (NSInteger s = 0; s < numSections && firstTrackItem == NSIntegerMax; s++) {
+            NSInteger items = [list numberOfItemsInSection:s];
+            for (NSInteger i = 0; i < MIN(items, 5); i++) {
+                UICollectionViewLayoutAttributes *a = [list.collectionViewLayout layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:i inSection:s]];
+                if (a.frame.size.height >= 48.0 && a.frame.size.height <= 88.0) {
+                    trackSection = s;
+                    firstTrackItem = i;
+                    break;
+                }
+            }
+        }
+        sg_evaluatingList = nil;
+    }
+    if (firstTrackItem == NSIntegerMax) firstTrackItem = 0;
+
+    NSInteger secItems = (trackSection < numSections) ? [list numberOfItemsInSection:trackSection] : 0;
+    NSInteger spotifyCount = MAX(0, secItems - firstTrackItem);
+    [store noteTrackCount:spotifyCount forPlaylist:plURI];
+
+    if (!entries.count) {
+        objc_setAssociatedObject(list, &kListLayoutInfoKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return nil;
+    }
+
+    NSArray<NSString *> *tracks = [store cachedSpotifyTracksForPlaylist:plURI] ?: @[];
+    SGRPlaylistSlotPlan *plan = [SGRPlaylistSlotPlan new];
+    plan.playlistURI = plURI;
+    plan.spotifyTracks = tracks;
+    plan.trackSection = trackSection;
+    plan.firstTrackItem = firstTrackItem;
+    plan.spotifyItemCount = spotifyCount;
+    plan.totalEntries = entries.count;
+    plan.entriesBySlot = [NSMutableDictionary dictionary];
+    plan.slotPrefixSums = [NSMutableArray arrayWithCapacity:(NSUInteger)(spotifyCount + 2)];
+
+    for (SGYouTubePlaylistEntry *e in entries) {
+        NSInteger slot = slotForEntry(e, tracks, spotifyCount);
+        NSMutableArray *bucket = plan.entriesBySlot[@(slot)];
+        if (!bucket) {
+            bucket = [NSMutableArray array];
+            plan.entriesBySlot[@(slot)] = bucket;
+        }
+        [bucket addObject:e];
+    }
+
+    NSInteger running = 0;
+    for (NSInteger s = 0; s <= spotifyCount; s++) {
+        running += (NSInteger)[plan.entriesBySlot[@(s)] count];
+        [plan.slotPrefixSums addObject:@(running)];
+    }
+    objc_setAssociatedObject(list, &kListLayoutInfoKey, plan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return plan;
+}
+
+static void renderYouTubeRowsInList(UICollectionView *list) {
+    UIView *page = SGRPlaylistPageOf(list);
     if (!page) return;
-    UICollectionView *list = nil;
-    for (UIView *v = cell.superview; v && v != page; v = v.superview) {
-        if ([v isKindOfClass:UICollectionView.class]) { list = (UICollectionView *)v; break; }
-    }
-    if (!list) return;
+    NSString *plURI = playlistURIForView(list);
+    if (!plURI.length) return;
 
-    NSString *plURI = playlistURIForView(cell);
-    SGRPlaylistSlotMap *map = plURI ? buildSlotMapForPlaylist(plURI) : nil;
-    NSInteger trackIdx = (map && isPlaylistTrackCell(cell)) ? trackIndexForCell(cell, list) : -1;
+    ensureLayoutHooksForList(list);
+    SGRPlaylistSlotPlan *prevPlan = objc_getAssociatedObject(list, &kListLayoutInfoKey);
+    NSUInteger prevTotal = prevPlan ? prevPlan.totalEntries : 0;
+    SGRPlaylistSlotPlan *plan = computePlanForList(list, plURI);
+    NSUInteger newTotal = plan ? plan.totalEntries : 0;
 
-    NSMutableArray<SGYouTubePlaylistEntry *> *before = [NSMutableArray array];
-    NSMutableArray<SGYouTubePlaylistEntry *> *after = [NSMutableArray array];
-    if (map && trackIdx >= 0) {
-        if (trackIdx == 0 && map.beforeFirst.count) [before addObjectsFromArray:map.beforeFirst];
-        NSArray *afterBucket = map.afterIndexMap[@(trackIdx)];
-        if (afterBucket.count) [after addObjectsFromArray:afterBucket];
+    if (prevTotal != newTotal) {
+        [list.collectionViewLayout invalidateLayout];
     }
 
-    NSMutableArray<SGRYouTubePlaylistRowView *> *pool = objc_getAssociatedObject(cell, &kCellYTStackKey);
-    if (!before.count && !after.count) {
-        for (SGRYouTubePlaylistRowView *rv in pool) [rv removeFromSuperview];
-        [pool removeAllObjects];
+    NSMutableArray<SGRYouTubePlaylistRowView *> *pool = objc_getAssociatedObject(list, &kListRowPoolKey);
+    UIView *emptyHost = objc_getAssociatedObject(list, &kEmptyHostKey);
+    emptyHost.hidden = YES;
+
+    if (!plan || plan.totalEntries == 0) {
+        for (SGRYouTubePlaylistRowView *rv in pool) rv.hidden = YES;
         return;
-    }
-
-    UIView *nativeContent = ((UICollectionViewCell *)cell).contentView;
-    CGFloat w = cell.bounds.size.width;
-    CGFloat totalExtra = (before.count + after.count) * kYTRowHeight;
-    CGFloat baseH = MAX(kYTRowHeight, cell.bounds.size.height - totalExtra);
-    CGFloat topY = before.count * kYTRowHeight;
-    if (nativeContent) {
-        nativeContent.frame = CGRectMake(0, topY, w, baseH);
     }
 
     if (!pool) {
         pool = [NSMutableArray array];
-        objc_setAssociatedObject(cell, &kCellYTStackKey, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    NSUInteger needed = before.count + after.count;
-    while (pool.count < needed) {
-        SGRYouTubePlaylistRowView *rv = [SGRYouTubePlaylistRowView new];
-        [pool addObject:rv];
-    }
-    for (NSUInteger i = needed; i < pool.count; i++) {
-        [pool[i] removeFromSuperview];
+        objc_setAssociatedObject(list, &kListRowPoolKey, pool, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
-    NSString *afterSpotifyURI = (trackIdx + 1 < (NSInteger)map.spotifyTracks.count) ? map.spotifyTracks[(NSUInteger)(trackIdx + 1)] : nil;
-    NSString *firstSpotifyURI = map.spotifyTracks.firstObject;
+    CGFloat w = list.bounds.size.width;
+    UICollectionViewLayout *layout = list.collectionViewLayout;
+    NSUInteger used = 0;
 
-    for (NSUInteger i = 0; i < before.count; i++) {
-        SGRYouTubePlaylistRowView *rv = pool[i];
-        if (rv.superview != cell) [cell addSubview:rv];
-        rv.frame = CGRectMake(0, i * kYTRowHeight, w, kYTRowHeight);
-        NSArray *follow = [before subarrayWithRange:NSMakeRange(i + 1, before.count - (i + 1))];
-        [rv configureWithEntry:before[i] playlistURI:plURI];
-        rv.onPlay = ^(SGYouTubePlaylistEntry *e) {
-            startPlaylistEntry(e, follow, firstSpotifyURI, plURI);
-        };
+    NSArray<NSNumber *> *sortedSlots = [plan.entriesBySlot.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    for (NSNumber *slotNum in sortedSlots) {
+        NSInteger slot = slotNum.integerValue;
+        NSArray<SGYouTubePlaylistEntry *> *bucket = plan.entriesBySlot[slotNum];
+        if (!bucket.count) continue;
+
+        CGFloat baseY = 0;
+        if (plan.spotifyItemCount == 0) {
+            UIViewController *headerVC = SGRPlaylistHeaderOf(page);
+            UIView *headerView = headerVC.viewIfLoaded;
+            baseY = headerView ? CGRectGetMaxY([headerView convertRect:headerView.bounds toView:list]) + 8.0 : 360.0;
+        } else if (slot == 0) {
+            sg_evaluatingList = list;
+            UICollectionViewLayoutAttributes *a0 = [layout layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:plan.firstTrackItem inSection:plan.trackSection]];
+            sg_evaluatingList = nil;
+            baseY = a0 ? CGRectGetMinY(a0.frame) : 340.0;
+        } else {
+            NSInteger prevItem = plan.firstTrackItem + slot - 1;
+            sg_evaluatingList = list;
+            UICollectionViewLayoutAttributes *aPrev = [layout layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:prevItem inSection:plan.trackSection]];
+            sg_evaluatingList = nil;
+            NSInteger shiftSlots = (slot - 1 < (NSInteger)plan.slotPrefixSums.count) ? plan.slotPrefixSums[(NSUInteger)(slot - 1)].integerValue : (NSInteger)plan.totalEntries;
+            baseY = aPrev ? (CGRectGetMaxY(aPrev.frame) + (CGFloat)shiftSlots * kYTRowHeight) : 340.0;
+        }
+
+        NSString *nextSpotifyURI = (slot < (NSInteger)plan.spotifyTracks.count) ? plan.spotifyTracks[(NSUInteger)slot] : nil;
+
+        for (NSUInteger i = 0; i < bucket.count; i++) {
+            while (pool.count <= used) {
+                SGRYouTubePlaylistRowView *rv = [SGRYouTubePlaylistRowView new];
+                [pool addObject:rv];
+                [list addSubview:rv];
+            }
+            SGRYouTubePlaylistRowView *rv = pool[used++];
+            if (rv.superview != list) [list addSubview:rv];
+            [list bringSubviewToFront:rv];
+            rv.hidden = NO;
+            rv.frame = CGRectMake(0, baseY + (CGFloat)i * kYTRowHeight, w, kYTRowHeight);
+            NSArray<SGYouTubePlaylistEntry *> *follow = [bucket subarrayWithRange:NSMakeRange(i + 1, bucket.count - (i + 1))];
+            [rv configureWithEntry:bucket[i] playlistURI:plURI];
+            rv.onPlay = ^(SGYouTubePlaylistEntry *e) {
+                startPlaylistEntry(e, follow, nextSpotifyURI, plURI);
+            };
+        }
     }
 
-    for (NSUInteger i = 0; i < after.count; i++) {
-        SGRYouTubePlaylistRowView *rv = pool[before.count + i];
-        if (rv.superview != cell) [cell addSubview:rv];
-        rv.frame = CGRectMake(0, topY + baseH + i * kYTRowHeight, w, kYTRowHeight);
-        NSArray *follow = [after subarrayWithRange:NSMakeRange(i + 1, after.count - (i + 1))];
-        [rv configureWithEntry:after[i] playlistURI:plURI];
-        rv.onPlay = ^(SGYouTubePlaylistEntry *e) {
-            startPlaylistEntry(e, follow, afterSpotifyURI, plURI);
-        };
+    for (NSUInteger i = used; i < pool.count; i++) {
+        pool[i].hidden = YES;
     }
 }
 
@@ -603,78 +784,18 @@ static void layoutEmbeddedRowsInCell(UIView *cell) {
 }
 %end
 
-%hook _TtC35ListUXPlatform_FreeTierPlaylistImpl25ElementCollectionViewCell
-- (void)layoutSubviews {
+%hook SPTFreeTierPlaylistEncoreHeaderViewController
+- (void)viewDidLayoutSubviews {
     %orig;
-    layoutEmbeddedRowsInCell((UIView *)self);
-}
-
-- (UICollectionViewLayoutAttributes *)preferredLayoutAttributesFittingAttributes:(UICollectionViewLayoutAttributes *)attributes {
-    UICollectionViewLayoutAttributes *result = %orig;
-    UIView *cell = (UIView *)self;
-    if (!isPlaylistTrackCell(cell)) return result;
-    NSString *plURI = playlistURIForView(cell);
-    SGRPlaylistSlotMap *map = plURI ? buildSlotMapForPlaylist(plURI) : nil;
-    if (!map) return result;
-    UIView *page = SGRPlaylistPageOf(cell);
-    NSNumber *trackSection = page ? objc_getAssociatedObject(page, &kTrackSectionKey) : nil;
-    if (trackSection && attributes.indexPath.section != trackSection.integerValue) return result;
-    NSInteger trackIdx = attributes.indexPath.item;
-    NSUInteger extra = (trackIdx == 0 ? map.beforeFirst.count : 0) + [map.afterIndexMap[@(trackIdx)] count];
-    if (extra > 0) {
-        result.size = CGSizeMake(result.size.width, result.size.height + extra * kYTRowHeight);
-    }
-    return result;
+    UIView *v = ((UIViewController *)self).viewIfLoaded;
+    if (v) playlistURIForView(v);
 }
 %end
 
 %hook _TtC35ListUXPlatform_FreeTierPlaylistImpl32FTPTouchCancellingCollectionView
 - (void)layoutSubviews {
     %orig;
-    UICollectionView *list = (UICollectionView *)self;
-    UIView *page = SGRPlaylistPageOf(list);
-    if (!page) return;
-    NSString *plURI = playlistURIForView(list);
-    NSArray<SGYouTubePlaylistEntry *> *entries = plURI ? [[SGYouTubePlaylistStore shared] entriesForPlaylist:plURI] : @[];
-    UIView *emptyHost = objc_getAssociatedObject(list, &kEmptyHostKey);
-
-    BOOL hasSpotifyTrackCell = NO;
-    for (UICollectionViewCell *c in list.visibleCells) {
-        if (isPlaylistTrackCell(c)) { hasSpotifyTrackCell = YES; break; }
-    }
-    if (hasSpotifyTrackCell || !entries.count) {
-        emptyHost.hidden = YES;
-        return;
-    }
-
-    UIViewController *headerVC = SGRPlaylistHeaderOf(page);
-    UIView *headerView = headerVC.viewIfLoaded;
-    CGFloat startY = headerView ? CGRectGetMaxY([headerView convertRect:headerView.bounds toView:list]) + 8.0 : 360.0;
-    if (!emptyHost) {
-        emptyHost = [UIView new];
-        objc_setAssociatedObject(list, &kEmptyHostKey, emptyHost, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [list addSubview:emptyHost];
-    }
-    emptyHost.hidden = NO;
-    CGFloat w = list.bounds.size.width;
-    emptyHost.frame = CGRectMake(0, startY, w, entries.count * kYTRowHeight);
-    while (emptyHost.subviews.count < entries.count) {
-        [emptyHost addSubview:[SGRYouTubePlaylistRowView new]];
-    }
-    for (NSUInteger i = 0; i < emptyHost.subviews.count; i++) {
-        SGRYouTubePlaylistRowView *rv = emptyHost.subviews[i];
-        if (i < entries.count) {
-            rv.hidden = NO;
-            rv.frame = CGRectMake(0, i * kYTRowHeight, w, kYTRowHeight);
-            NSArray *follow = [entries subarrayWithRange:NSMakeRange(i + 1, entries.count - (i + 1))];
-            [rv configureWithEntry:entries[i] playlistURI:plURI];
-            rv.onPlay = ^(SGYouTubePlaylistEntry *e) {
-                startPlaylistEntry(e, follow, nil, plURI);
-            };
-        } else {
-            rv.hidden = YES;
-        }
-    }
+    renderYouTubeRowsInList((UICollectionView *)self);
 }
 %end
 
@@ -692,9 +813,6 @@ static void invalidateOpenPlaylistLayout(void) {
             UICollectionView *cv = (UICollectionView *)v;
             [cv.collectionViewLayout invalidateLayout];
             [cv setNeedsLayout];
-            for (UICollectionViewCell *c in cv.visibleCells) {
-                [c setNeedsLayout];
-            }
         }
     });
 }
@@ -712,7 +830,6 @@ static void invalidateOpenPlaylistLayout(void) {
     }];
     SGRequireClasses(@[
         @"_TtC35ListUXPlatform_FreeTierPlaylistImpl17FTPViewController",
-        @"_TtC35ListUXPlatform_FreeTierPlaylistImpl25ElementCollectionViewCell",
         @"_TtC35ListUXPlatform_FreeTierPlaylistImpl32FTPTouchCancellingCollectionView",
     ]);
 }

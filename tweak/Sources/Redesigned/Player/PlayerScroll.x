@@ -55,6 +55,10 @@ static void holdAtTop(UIScrollView *list) {
 %hook _TtC21NowPlaying_ScrollImpl23NPVScrollViewController
 - (void)scrollViewDidScroll:(UIScrollView *)list {
     holdAtTop(list);
+    if ([list.accessibilityIdentifier isEqualToString:kListIdentifier] && list.isDragging
+        && list.contentOffset.y < -list.adjustedContentInset.top - 2.0) {
+        SGRPlayerNoteInteractivePull();
+    }
     %orig;
 }
 

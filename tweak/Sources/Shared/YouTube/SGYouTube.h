@@ -124,6 +124,7 @@ void SGYouTubeMatchTrack(NSString *trackURI, NSString *title, NSString *artist, 
                          void (^completion)(SGYouTubeMatch *match));
 void SGYouTubeSaveManualMatch(NSString *trackURI, SGYouTubeCandidate *candidate);
 void SGYouTubeSaveOffset(NSString *trackURI, NSString *videoID, double offsetSeconds);
+NSString *SGYouTubeLookupSpotifyTrackIDForVideo(NSString *videoID);
 void SGYouTubeClearCache(void);
 
 #pragma mark - Synced Playback Coordinator (Concept A)
@@ -212,6 +213,8 @@ extern NSNotificationName const SGYouTubePlaylistsDidChangeNotification;
 - (void)removeVideo:(NSString *)videoID fromPlaylist:(NSString *)playlistURI;
 - (void)moveEntryWithID:(NSString *)entryID inPlaylist:(NSString *)playlistURI delta:(NSInteger)delta;
 - (void)moveEntryWithID:(NSString *)entryID inPlaylist:(NSString *)playlistURI toExtreme:(BOOL)toTop;
+- (void)noteTrackCount:(NSInteger)count forPlaylist:(NSString *)playlistURI;
+- (NSArray<SGYouTubePlaylistInfo *> *)knownPlaylistListSync;
 - (void)fetchUserPlaylists:(void (^)(NSArray<SGYouTubePlaylistInfo *> *playlists))completion;
 - (NSArray<NSString *> *)cachedSpotifyTracksForPlaylist:(NSString *)playlistURI;
 - (void)resolveSpotifyTracksForPlaylist:(NSString *)playlistURI

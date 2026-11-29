@@ -44,7 +44,18 @@ static UIView *newShape(SGRGlassMode mode) {
 
 #pragma mark - inside a control
 
-static char kInsideModeKey, kFilmKey;
+static char kInsideModeKey, kFilmKey, kInsideMetaKey;
+
+@interface SGRGlassInsideMeta : NSObject
+@property (nonatomic, weak) UIView *control;
+@property (nonatomic) const void *assocKey;
+@property (nonatomic) CGSize size;
+@property (nonatomic) BOOL capsule;
+@property (nonatomic) BOOL prominent;
+@end
+
+@implementation SGRGlassInsideMeta
+@end
 
 // Where a caller's own subviews go: the content view of a visual effect view or a legacy pane, the view itself otherwise.
 static UIView *glassContent(UIView *glass) {
@@ -120,6 +131,16 @@ static UIView *glassInside(UIView *control, const void *key, CGSize size, BOOL c
     if (mode == SGRGlassModeLegacy) SGGlassInteractive(control, shape);
     CGPoint middle = CGPointMake(CGRectGetMidX(control.bounds), CGRectGetMidY(control.bounds));
     if (!CGPointEqualToPoint(shape.center, middle)) shape.center = middle;
+    SGRGlassInsideMeta *meta = objc_getAssociatedObject(shape, &kInsideMetaKey);
+    if (!meta) {
+        meta = [SGRGlassInsideMeta new];
+        objc_setAssociatedObject(shape, &kInsideMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    meta.control = control;
+    meta.assocKey = key;
+    meta.size = size;
+    meta.capsule = capsule;
+    meta.prominent = prominent;
     return shape;
 }
 
@@ -203,10 +224,10 @@ void SGRShowGlass(UIView *shape, BOOL shown) {
 }
 
 static void collectActiveEffectViews(UIView *view, NSMutableArray<UIVisualEffectView *> *out) {
-    if (!view) return;
+    if (!view || view.hidden) return;
     if ([view isKindOfClass:UIVisualEffectView.class]) {
         UIVisualEffectView *vev = (UIVisualEffectView *)view;
-        if (vev.effect) [out addObject:vev];
+        if (vev.effect && vev.window && !vev.maskView) [out addObject:vev];
     }
     for (UIView *sub in view.subviews) {
         collectActiveEffectViews(sub, out);
@@ -221,17 +242,50 @@ void SGRRebuildGlassIn(UIView *root) {
     [UIView performWithoutAnimation:^{
         for (UIVisualEffectView *vev in views) {
             UIVisualEffect *cur = vev.effect;
-            if (!cur) continue;
+            if (!cur || !vev.superview) continue;
+            SGRGlassInsideMeta *meta = objc_getAssociatedObject(vev, &kInsideMetaKey);
+            if (meta && meta.control && meta.assocKey) {
+                UIView *ctl = meta.control;
+                const void *key = meta.assocKey;
+                CGSize size = meta.size;
+                BOOL capsule = meta.capsule;
+                BOOL prominent = meta.prominent;
+                if (objc_getAssociatedObject(ctl, key) == vev) {
+                    objc_setAssociatedObject(ctl, key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                [vev removeFromSuperview];
+                glassInside(ctl, key, size, capsule, prominent);
+                continue;
+            }
+            UIView *parent = vev.superview;
+            NSUInteger idx = [parent.subviews indexOfObject:vev];
             id cornerCfg = [vev respondsToSelector:@selector(cornerConfiguration)] ? [(id)vev cornerConfiguration] : nil;
             UIVisualEffect *fresh = [NSStringFromClass(cur.class) containsString:@"Glass"]
                 ? SGGlassEffect()
                 : [cur copy];
             if (!fresh) fresh = cur;
-            vev.effect = nil;
-            vev.effect = fresh;
-            if (cornerCfg && [vev respondsToSelector:@selector(setCornerConfiguration:)]) {
-                [(id)vev setCornerConfiguration:cornerCfg];
-                vev.clipsToBounds = NO;
+            UIVisualEffectView *replacement = [[UIVisualEffectView alloc] initWithEffect:fresh];
+            replacement.frame = vev.frame;
+            replacement.autoresizingMask = vev.autoresizingMask;
+            replacement.overrideUserInterfaceStyle = vev.overrideUserInterfaceStyle;
+            replacement.userInteractionEnabled = vev.userInteractionEnabled;
+            replacement.accessibilityElementsHidden = vev.accessibilityElementsHidden;
+            replacement.alpha = vev.alpha;
+            replacement.layer.zPosition = vev.layer.zPosition;
+            replacement.layer.cornerRadius = vev.layer.cornerRadius;
+            replacement.layer.cornerCurve = vev.layer.cornerCurve;
+            replacement.clipsToBounds = vev.clipsToBounds;
+            if (cornerCfg && [replacement respondsToSelector:@selector(setCornerConfiguration:)]) {
+                [(id)replacement setCornerConfiguration:cornerCfg];
+                replacement.clipsToBounds = NO;
+            }
+            NSArray<UIView *> *kids = [vev.contentView.subviews copy];
+            for (UIView *kid in kids) [replacement.contentView addSubview:kid];
+            [vev removeFromSuperview];
+            if (idx != NSNotFound && idx <= parent.subviews.count) {
+                [parent insertSubview:replacement atIndex:idx];
+            } else {
+                [parent addSubview:replacement];
             }
         }
     }];

@@ -247,6 +247,7 @@ UIView *SGRPlayerMakeVolumeRow(void);
 
 // PlayerMorph.x glass hierarchy tracking and cancelled-dismissal recovery.
 void SGRPlayerNoteHeaderHost(UIView *host);
+void SGRPlayerNoteInteractivePull(void);
 void SGRSchedulePlayerGlassHeal(NSString *reason);
 
 // PlayerHeader.x center label / mode switch integration.

@@ -553,4 +553,8 @@ void SGRYouTubePlayerLyricsChanged(void) {
                                                 usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ updateMVOverlay(sg_npvHost.window != nil); });
     }];
+    [NSNotificationCenter.defaultCenter addObserverForName:SGYouTubeTransportStateDidChangeNotification object:nil queue:nil
+                                                usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ SGRPlayerLyricsChanged(); });
+    }];
 }

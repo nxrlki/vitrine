@@ -877,7 +877,11 @@ static void durationUnitLaidOut(UIViewController *unit) {
 // Lines kept for the track playing, or the look for them over with none. The glyph is told only when they
 // are here, since SGRPlayerLyricsChanged sets the animated artwork's blur each time.
 - (void)linesKept:(NSNotification *)note {
-    if (![note.object isEqual:SGKaraokePlayingTrack()]) return;
+    NSString *playing = SGKaraokePlayingTrack();
+    NSString *spURI = SGURIString(SGPlayerState().track.URI);
+    BOOL matches = [note.object isEqual:playing]
+        || ([note.object isKindOfClass:NSString.class] && spURI.length && [spURI hasSuffix:(NSString *)note.object]);
+    if (!matches) return;
     if (SGRPlayerLyricsAvailable()) SGRPlayerLyricsChanged();
     else [self closeIfNone];
     SGRPlayerLandscapeLinesChanged();

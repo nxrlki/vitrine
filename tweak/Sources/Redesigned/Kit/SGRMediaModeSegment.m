@@ -11,21 +11,32 @@ static const CGFloat kThumbInset = 3.0;
 static char kSegGlassKey, kSegDimKey;
 
 @implementation SGRMediaModeSegment {
-    UIView *_glass;
     UIView *_thumb;
     UILabel *_songLabel;
     UILabel *_videoLabel;
+    NSString *_leftTitle;
+    NSString *_rightTitle;
+    CGFloat _preferredWidth;
     BOOL _trackingDrag;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
-    CGRect f = CGRectIsEmpty(frame) ? CGRectMake(0, 0, kSegmentWidth, kSegmentHeight) : frame;
+    CGFloat w = CGRectIsEmpty(frame) ? kSegmentWidth : frame.size.width;
+    return [self initWithLeftTitle:@"Song" rightTitle:@"Video" width:w];
+}
+
+- (instancetype)initWithLeftTitle:(NSString *)leftTitle rightTitle:(NSString *)rightTitle width:(CGFloat)width {
+    CGFloat w = width > 20.0 ? width : kSegmentWidth;
+    CGRect f = CGRectMake(0, 0, w, kSegmentHeight);
     if (!(self = [super initWithFrame:f])) return nil;
+    _leftTitle = [leftTitle.length ? leftTitle : @"Song" copy];
+    _rightTitle = [rightTitle.length ? rightTitle : @"Video" copy];
+    _preferredWidth = w;
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     self.clipsToBounds = NO;
 
-    _glass = SGRGlassCapsuleInside(self, &kSegGlassKey, f.size, NO);
-    SGRDarkenGlass(_glass, &kSegDimKey, f.size.height * 0.5, SGRBarDim);
+    UIView *glass = SGRGlassCapsuleInside(self, &kSegGlassKey, f.size, NO);
+    if (glass) SGRDarkenGlass(glass, &kSegDimKey, f.size.height * 0.5, SGRBarDim);
 
     _thumb = [UIView new];
     _thumb.userInteractionEnabled = NO;
@@ -34,13 +45,13 @@ static char kSegGlassKey, kSegDimKey;
     [self addSubview:_thumb];
 
     _songLabel = [UILabel new];
-    _songLabel.text = @"Song";
+    _songLabel.text = _leftTitle;
     _songLabel.textAlignment = NSTextAlignmentCenter;
     _songLabel.userInteractionEnabled = NO;
     [self addSubview:_songLabel];
 
     _videoLabel = [UILabel new];
-    _videoLabel.text = @"Video";
+    _videoLabel.text = _rightTitle;
     _videoLabel.textAlignment = NSTextAlignmentCenter;
     _videoLabel.userInteractionEnabled = NO;
     [self addSubview:_videoLabel];
@@ -52,7 +63,7 @@ static char kSegGlassKey, kSegDimKey;
 }
 
 - (CGSize)intrinsicContentSize {
-    return CGSizeMake(kSegmentWidth, kSegmentHeight);
+    return CGSizeMake(_preferredWidth > 0 ? _preferredWidth : kSegmentWidth, kSegmentHeight);
 }
 
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
@@ -66,8 +77,10 @@ static char kSegGlassKey, kSegDimKey;
 - (void)setSelectedIndex:(NSInteger)index animated:(BOOL)animated {
     NSInteger clamped = index == 1 ? 1 : 0;
     _selectedIndex = clamped;
-    self.accessibilityLabel = clamped == 0 ? @"Mode: Song" : @"Mode: Video";
-    self.accessibilityHint = clamped == 0 ? @"Double tap to switch to Video" : @"Double tap to switch to Song";
+    NSString *curName = (clamped == 0 ? _leftTitle : _rightTitle) ?: @"Option";
+    NSString *otherName = (clamped == 0 ? _rightTitle : _leftTitle) ?: @"Other";
+    self.accessibilityLabel = [NSString stringWithFormat:@"Mode: %@", curName];
+    self.accessibilityHint = [NSString stringWithFormat:@"Double tap to switch to %@", otherName];
     [self updateAppearanceAnimated:animated];
 }
 
@@ -101,8 +114,8 @@ static char kSegGlassKey, kSegDimKey;
     [super layoutSubviews];
     CGRect b = self.bounds;
     if (b.size.width < 20.0 || b.size.height < 12.0) return;
-    _glass = SGRGlassCapsuleInside(self, &kSegGlassKey, b.size, NO);
-    SGRDarkenGlass(_glass, &kSegDimKey, b.size.height * 0.5, SGRBarDim);
+    UIView *glass = SGRGlassCapsuleInside(self, &kSegGlassKey, b.size, NO);
+    if (glass) SGRDarkenGlass(glass, &kSegDimKey, b.size.height * 0.5, SGRBarDim);
     CGFloat halfW = b.size.width * 0.5;
     _songLabel.frame = CGRectMake(0, 0, halfW, b.size.height);
     _videoLabel.frame = CGRectMake(halfW, 0, halfW, b.size.height);
