@@ -34,6 +34,8 @@ static NSMutableSet<NSString *> *sg_asking;
 static NSMutableDictionary<NSString *, NSNumber *> *sg_losses;   // requests lost in a row, by track
 static NSMutableSet<NSString *> *sg_looking;   // asked of the sources or spclient right now (SGKaraokeLooking)
 static NSDictionary<NSString *, NSString *> *sg_spclientHeaders;
+static NSString *sg_spclientUsername;
+static NSMutableArray<void (^)(NSURL *url, NSData *data)> *sg_jsonTaps;
 static NSMutableArray<void (^)(NSDictionary<NSString *, NSString *> *)> *sg_headersWaiting;   // SGSpclientHeaders
 static __weak id sg_player;
 // Every track the player has reported, by id, so a source can name a track that is not the one
@@ -44,7 +46,7 @@ static NSMutableDictionary<NSString *, SPTPlayerTrack *> *sg_seenTracks;
 static __weak SPTPlayerTrack *sg_lastSeen;
 static NSString *sg_lastSeenID;   // the player makes a new track object on every state it reports, so the id is what tells a change
 static BOOL sg_ownSources;   // a source of the mod's answers the color-lyrics request, not Spotify
-static char kBodyKey;
+static char kBodyKey, kTapBodyKey;
 
 static NSString *trackInURL(NSURL *url) {
     NSString *path = url.path;
@@ -54,8 +56,29 @@ static NSString *trackInURL(NSURL *url) {
     return track.length ? track : nil;
 }
 
+static NSString *usernameInPath(NSString *path) {
+    if (!path.length) return nil;
+    for (NSString *marker in @[@"/users/", @"/user/"]) {
+        NSRange r = [path rangeOfString:marker];
+        if (r.location == NSNotFound) continue;
+        NSString *rest = [path substringFromIndex:NSMaxRange(r)];
+        NSString *comp = [rest componentsSeparatedByString:@"/"].firstObject;
+        comp = [comp componentsSeparatedByString:@"?"].firstObject;
+        if (comp.length && ![comp isEqualToString:@"me"] && ![comp isEqualToString:@"profile"]) {
+            return [comp stringByRemovingPercentEncoding] ?: comp;
+        }
+    }
+    return nil;
+}
+
 static void rememberHeaders(NSURLSession *session, NSURLRequest *request) {
-    if (![request.URL.host containsString:@"spclient"]) return;
+    NSString *host = request.URL.host.lowercaseString;
+    if (![host containsString:@"spclient"] && ![host containsString:@"spotify.com"]) return;
+    NSString *uname = usernameInPath(request.URL.path);
+    if (uname.length && ![uname isEqualToString:sg_spclientUsername]) {
+        sg_spclientUsername = [uname copy];
+    }
+    if (![host containsString:@"spclient"]) return;
     NSMutableDictionary<NSString *, NSString *> *all = [NSMutableDictionary dictionary];
     [session.configuration.HTTPAdditionalHeaders enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
         if ([key isKindOfClass:NSString.class] && [value isKindOfClass:NSString.class]) all[[key lowercaseString]] = value;
@@ -81,13 +104,59 @@ NSDictionary<NSString *, NSString *> *SGCurrentSpclientHeaders(void) {
     return sg_spclientHeaders;
 }
 
-void SGSpclientHeaders(void (^use)(NSDictionary<NSString *, NSString *> *headers)) {
-    if (sg_spclientHeaders) {
-        use(sg_spclientHeaders);
-        return;
+NSString *SGCurrentSpclientUsername(void) {
+    return sg_spclientUsername;
+}
+
+void SGRegisterSpclientJSONTap(void (^tap)(NSURL *url, NSData *data)) {
+    if (!tap) return;
+    static dispatch_once_t once;
+    static dispatch_queue_t tapLock;
+    dispatch_once(&once, ^{ tapLock = dispatch_queue_create("com.spotifyglass.tapreg", DISPATCH_QUEUE_SERIAL); });
+    dispatch_sync(tapLock, ^{
+        if (!sg_jsonTaps) sg_jsonTaps = [NSMutableArray array];
+        [sg_jsonTaps addObject:[tap copy]];
+    });
+}
+
+static BOOL isTappedPlaylistURL(NSURL *url) {
+    if (!sg_jsonTaps.count || !url) return NO;
+    NSString *host = url.host.lowercaseString;
+    if (!([host containsString:@"spclient.wg.spotify.com"] ||
+          [host containsString:@"api-partner.spotify.com"] ||
+          [host isEqualToString:@"api.spotify.com"])) return NO;
+    NSString *low = url.path.lowercaseString;
+    return [low containsString:@"rootlist"] || [low containsString:@"playlist"] ||
+           [low containsString:@"library"] || [low containsString:@"pathfinder"] ||
+           [low containsString:@"user-profile-view"];
+}
+
+static void tapReceived(NSURLSession *session, NSURLSessionTask *task, NSData *data) {
+    if (!data.length || !isTappedPlaylistURL(task.currentRequest.URL)) return;
+    NSMutableData *buf = objc_getAssociatedObject(task, &kTapBodyKey);
+    if (!buf) {
+        buf = [NSMutableData data];
+        objc_setAssociatedObject(task, &kTapBodyKey, buf, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (!sg_headersWaiting) sg_headersWaiting = [NSMutableArray array];
-    [sg_headersWaiting addObject:[use copy]];
+    if (buf.length + data.length <= 2 * 1024 * 1024) {
+        [buf appendData:data];
+    }
+}
+
+static void tapCompleted(NSURLSessionTask *task, NSError *error) {
+    NSMutableData *buf = objc_getAssociatedObject(task, &kTapBodyKey);
+    if (!buf) return;
+    objc_setAssociatedObject(task, &kTapBodyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (error || !buf.length) return;
+    NSURL *url = task.currentRequest.URL;
+    NSData *snapshot = [buf copy];
+    NSArray *taps = [sg_jsonTaps copy];
+    if (!taps.count) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        for (void (^tap)(NSURL *, NSData *) in taps) {
+            tap(url, snapshot);
+        }
+    });
 }
 
 static SPTPlayerState *playerState(void);
@@ -155,6 +224,7 @@ void SGKaraokeKeepLines(NSString *track, NSArray<SGKaraokeLine *> *lines) {
 
 static void received(NSURLSession *session, NSURLSessionTask *task, NSData *data) {
     rememberHeaders(session, task.currentRequest);
+    tapReceived(session, task, data);
     if (sg_ownSources || !trackInURL(task.currentRequest.URL)) return;
     NSMutableData *body = objc_getAssociatedObject(task, &kBodyKey);
     if (!body) objc_setAssociatedObject(task, &kBodyKey, (body = [NSMutableData data]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -162,6 +232,7 @@ static void received(NSURLSession *session, NSURLSessionTask *task, NSData *data
 }
 
 static void completed(NSURLSessionTask *task, NSError *error) {
+    tapCompleted(task, error);
     NSMutableData *body = objc_getAssociatedObject(task, &kBodyKey);
     if (!body) {
         NSString *path = task.currentRequest.URL.path;
@@ -595,6 +666,11 @@ static SGKaraokeTrackWatcher *sg_trackWatcher;
 %hook SPTDataLoaderService
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
     rememberHeaders(session, task.currentRequest);
+    tapReceived(session, task, data);
+    %orig;
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    tapCompleted(task, error);
     %orig;
 }
 %end
@@ -602,6 +678,11 @@ static SGKaraokeTrackWatcher *sg_trackWatcher;
 %hook _TtC26Connectivity_HttpClientKit20HttpClientURLSession
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
     rememberHeaders(session, task.currentRequest);
+    tapReceived(session, task, data);
+    %orig;
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    tapCompleted(task, error);
     %orig;
 }
 %end

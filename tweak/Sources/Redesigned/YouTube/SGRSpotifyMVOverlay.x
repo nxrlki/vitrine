@@ -413,6 +413,7 @@ static void updateMVOverlay(BOOL animated) {
     }
 
     // Position Apple Music style "Song | Video" Liquid Glass switch centered in the player's header row.
+    SGRPlayerSetHeaderTitleHidden(wantSegment, animated);
     UIView *headerHost = SGRPlayerHeaderHostView();
     UIView *segParent = (headerHost && headerHost.window == host.window) ? headerHost : host;
     if (wantSegment || sg_segmentShown) {
@@ -429,7 +430,6 @@ static void updateMVOverlay(BOOL animated) {
             [sg_modeSegment setSelectedIndex:(mvActive ? 1 : 0) animated:animated];
         }
     }
-    SGRPlayerSetHeaderTitleHidden(wantSegment, animated);
 
     if (wantSurface != sg_surfaceShown) {
         sg_surfaceShown = wantSurface;

@@ -216,6 +216,9 @@ extern NSNotificationName const SGYouTubePlaylistsDidChangeNotification;
 - (void)noteTrackCount:(NSInteger)count forPlaylist:(NSString *)playlistURI;
 - (NSArray<SGYouTubePlaylistInfo *> *)knownPlaylistListSync;
 - (void)fetchUserPlaylists:(void (^)(NSArray<SGYouTubePlaylistInfo *> *playlists))completion;
+- (void)addPlaylistByLinkOrURI:(NSString *)input
+                    completion:(void (^)(SGYouTubePlaylistInfo *info, NSString *errorMessage))completion;
+- (SGYouTubePlaylistInfo *)createLocalPlaylistNamed:(NSString *)name;
 - (NSArray<NSString *> *)cachedSpotifyTracksForPlaylist:(NSString *)playlistURI;
 - (void)resolveSpotifyTracksForPlaylist:(NSString *)playlistURI
                              completion:(void (^)(NSArray<NSString *> *trackURIs))completion;

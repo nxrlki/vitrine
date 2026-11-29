@@ -244,49 +244,17 @@ void SGRRebuildGlassIn(UIView *root) {
             UIVisualEffect *cur = vev.effect;
             if (!cur || !vev.superview) continue;
             SGRGlassInsideMeta *meta = objc_getAssociatedObject(vev, &kInsideMetaKey);
-            if (meta && meta.control && meta.assocKey) {
-                UIView *ctl = meta.control;
-                const void *key = meta.assocKey;
-                CGSize size = meta.size;
-                BOOL capsule = meta.capsule;
-                BOOL prominent = meta.prominent;
-                if (objc_getAssociatedObject(ctl, key) == vev) {
-                    objc_setAssociatedObject(ctl, key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                }
-                [vev removeFromSuperview];
-                glassInside(ctl, key, size, capsule, prominent);
-                continue;
+            if (!meta || !meta.control || !meta.assocKey) continue;
+            UIView *ctl = meta.control;
+            const void *key = meta.assocKey;
+            CGSize size = meta.size;
+            BOOL capsule = meta.capsule;
+            BOOL prominent = meta.prominent;
+            if (objc_getAssociatedObject(ctl, key) == vev) {
+                objc_setAssociatedObject(ctl, key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
-            UIView *parent = vev.superview;
-            NSUInteger idx = [parent.subviews indexOfObject:vev];
-            id cornerCfg = [vev respondsToSelector:@selector(cornerConfiguration)] ? [(id)vev cornerConfiguration] : nil;
-            UIVisualEffect *fresh = [NSStringFromClass(cur.class) containsString:@"Glass"]
-                ? SGGlassEffect()
-                : [cur copy];
-            if (!fresh) fresh = cur;
-            UIVisualEffectView *replacement = [[UIVisualEffectView alloc] initWithEffect:fresh];
-            replacement.frame = vev.frame;
-            replacement.autoresizingMask = vev.autoresizingMask;
-            replacement.overrideUserInterfaceStyle = vev.overrideUserInterfaceStyle;
-            replacement.userInteractionEnabled = vev.userInteractionEnabled;
-            replacement.accessibilityElementsHidden = vev.accessibilityElementsHidden;
-            replacement.alpha = vev.alpha;
-            replacement.layer.zPosition = vev.layer.zPosition;
-            replacement.layer.cornerRadius = vev.layer.cornerRadius;
-            replacement.layer.cornerCurve = vev.layer.cornerCurve;
-            replacement.clipsToBounds = vev.clipsToBounds;
-            if (cornerCfg && [replacement respondsToSelector:@selector(setCornerConfiguration:)]) {
-                [(id)replacement setCornerConfiguration:cornerCfg];
-                replacement.clipsToBounds = NO;
-            }
-            NSArray<UIView *> *kids = [vev.contentView.subviews copy];
-            for (UIView *kid in kids) [replacement.contentView addSubview:kid];
             [vev removeFromSuperview];
-            if (idx != NSNotFound && idx <= parent.subviews.count) {
-                [parent insertSubview:replacement atIndex:idx];
-            } else {
-                [parent addSubview:replacement];
-            }
+            glassInside(ctl, key, size, capsule, prominent);
         }
     }];
 }

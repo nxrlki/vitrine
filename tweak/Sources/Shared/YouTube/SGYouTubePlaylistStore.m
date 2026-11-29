@@ -94,6 +94,11 @@ NSNotificationName const SGYouTubePlaylistsDidChangeNotification = @"spotifyglas
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     _filePath = [dir stringByAppendingPathComponent:@"youtube_playlists.json"];
     [self loadFromDisk];
+
+    __weak typeof(self) weakSelf = self;
+    SGRegisterSpclientJSONTap(^(NSURL *url, NSData *data) {
+        [weakSelf harvestPlaylistsFromData:data sourceURL:url];
+    });
     return self;
 }
 
@@ -515,49 +520,104 @@ NSNotificationName const SGYouTubePlaylistsDidChangeNotification = @"spotifyglas
     }
 }
 
-static void collectPlaylistsFromJSON(id node,
+static NSURL *imageURLFromDictionary(NSDictionary *dict) {
+    NSArray *imgs = [dict[@"images"] isKindOfClass:NSArray.class] ? dict[@"images"] : nil;
+    if ([imgs.firstObject isKindOfClass:NSDictionary.class]) {
+        NSString *u = imgs.firstObject[@"url"];
+        if ([u isKindOfClass:NSString.class] && u.length) return [NSURL URLWithString:u];
+    }
+    if ([dict[@"images"] isKindOfClass:NSDictionary.class]) {
+        NSArray *items = [dict[@"images"][@"items"] isKindOfClass:NSArray.class] ? dict[@"images"][@"items"] : nil;
+        if ([items.firstObject isKindOfClass:NSDictionary.class]) {
+            NSArray *sources = [items.firstObject[@"sources"] isKindOfClass:NSArray.class] ? items.firstObject[@"sources"] : nil;
+            if ([sources.firstObject isKindOfClass:NSDictionary.class]) {
+                NSString *u = sources.firstObject[@"url"];
+                if ([u isKindOfClass:NSString.class] && u.length) return [NSURL URLWithString:u];
+            }
+        }
+    }
+    NSString *direct = [dict[@"image_url"] isKindOfClass:NSString.class] ? dict[@"image_url"] : nil;
+    return direct.length ? [NSURL URLWithString:direct] : nil;
+}
+
+static BOOL collectPlaylistsFromJSON(id node,
                                      SGYouTubePlaylistStore *store,
                                      NSMutableDictionary<NSString *, SGYouTubePlaylistInfo *> *byURI,
                                      NSMutableArray<SGYouTubePlaylistInfo *> *outList) {
+    BOOL learnedAny = NO;
     if ([node isKindOfClass:NSArray.class]) {
-        for (id child in (NSArray *)node) collectPlaylistsFromJSON(child, store, byURI, outList);
-        return;
+        for (id child in (NSArray *)node) {
+            if (collectPlaylistsFromJSON(child, store, byURI, outList)) learnedAny = YES;
+        }
+        return learnedAny;
     }
-    if (![node isKindOfClass:NSDictionary.class]) return;
+    if (![node isKindOfClass:NSDictionary.class]) return NO;
     NSDictionary *dict = (NSDictionary *)node;
-    NSString *uri = [dict[@"uri"] isKindOfClass:NSString.class] ? dict[@"uri"] : nil;
-    NSString *name = [dict[@"name"] isKindOfClass:NSString.class] ? dict[@"name"] : nil;
+    NSDictionary *dataDict = [dict[@"data"] isKindOfClass:NSDictionary.class] ? dict[@"data"] : nil;
+    NSDictionary *attrsDict = [dict[@"attributes"] isKindOfClass:NSDictionary.class] ? dict[@"attributes"] : nil;
+
+    NSString *uri = [dict[@"uri"] isKindOfClass:NSString.class] ? dict[@"uri"]
+        : [dict[@"_uri"] isKindOfClass:NSString.class] ? dict[@"_uri"]
+        : [dataDict[@"uri"] isKindOfClass:NSString.class] ? dataDict[@"uri"]
+        : nil;
+    if ([uri hasPrefix:@"https://open.spotify.com/playlist/"]) {
+        NSString *tail = [uri substringFromIndex:@"https://open.spotify.com/playlist/".length];
+        NSString *pid = [[tail componentsSeparatedByString:@"?"] firstObject];
+        if (pid.length) uri = [@"spotify:playlist:" stringByAppendingString:pid];
+    }
+
+    NSString *name = [dict[@"name"] isKindOfClass:NSString.class] ? dict[@"name"]
+        : [dataDict[@"name"] isKindOfClass:NSString.class] ? dataDict[@"name"]
+        : [attrsDict[@"name"] isKindOfClass:NSString.class] ? attrsDict[@"name"]
+        : nil;
+
     if ([uri hasPrefix:@"spotify:playlist:"] && name.length) {
-        SGYouTubePlaylistInfo *info = byURI[uri] ?: [SGYouTubePlaylistInfo new];
+        BOOL wasNew = ([store nameForPlaylistURI:uri].length == 0);
+        SGYouTubePlaylistInfo *info = byURI ? byURI[uri] : nil;
+        if (!info) info = [SGYouTubePlaylistInfo new];
         info.uri = uri;
         info.name = name;
-        if ([dict[@"owner"] isKindOfClass:NSDictionary.class]) {
-            info.ownerName = dict[@"owner"][@"display_name"];
+        NSDictionary *metaSrc = dataDict ?: dict;
+        if ([metaSrc[@"owner"] isKindOfClass:NSDictionary.class]) {
+            info.ownerName = metaSrc[@"owner"][@"display_name"] ?: metaSrc[@"owner"][@"name"];
+        } else if ([metaSrc[@"ownerV2"] isKindOfClass:NSDictionary.class] && [metaSrc[@"ownerV2"][@"data"] isKindOfClass:NSDictionary.class]) {
+            info.ownerName = metaSrc[@"ownerV2"][@"data"][@"name"];
         } else if ([dict[@"owner_name"] isKindOfClass:NSString.class]) {
             info.ownerName = dict[@"owner_name"];
         }
-        if ([dict[@"tracks"] isKindOfClass:NSDictionary.class]) {
-            info.spotifyTrackCount = [dict[@"tracks"][@"total"] integerValue];
+        if ([metaSrc[@"tracks"] isKindOfClass:NSDictionary.class]) {
+            info.spotifyTrackCount = [metaSrc[@"tracks"][@"total"] integerValue];
         } else if ([dict[@"total_length"] respondsToSelector:@selector(integerValue)]) {
             info.spotifyTrackCount = [dict[@"total_length"] integerValue];
+        } else if ([attrsDict[@"length"] respondsToSelector:@selector(integerValue)]) {
+            info.spotifyTrackCount = [attrsDict[@"length"] integerValue];
         }
-        NSArray *imgs = [dict[@"images"] isKindOfClass:NSArray.class] ? dict[@"images"] : nil;
-        if ([imgs.firstObject isKindOfClass:NSDictionary.class]) {
-            NSString *u = imgs.firstObject[@"url"];
-            if (u.length) info.imageURL = [NSURL URLWithString:u];
-        } else if ([dict[@"image_url"] isKindOfClass:NSString.class] && [dict[@"image_url"] length]) {
-            info.imageURL = [NSURL URLWithString:dict[@"image_url"]];
-        }
+        info.imageURL = imageURLFromDictionary(metaSrc) ?: imageURLFromDictionary(dict);
         [store noteKnownPlaylistURI:uri name:name imageURL:info.imageURL];
-        if (!byURI[uri]) {
+        if (wasNew) learnedAny = YES;
+        if (byURI && outList && !byURI[uri]) {
             byURI[uri] = info;
             [outList addObject:info];
         }
     }
     for (id val in dict.allValues) {
         if ([val isKindOfClass:NSArray.class] || [val isKindOfClass:NSDictionary.class]) {
-            collectPlaylistsFromJSON(val, store, byURI, outList);
+            if (collectPlaylistsFromJSON(val, store, byURI, outList)) learnedAny = YES;
         }
+    }
+    return learnedAny;
+}
+
+- (void)harvestPlaylistsFromData:(NSData *)data sourceURL:(NSURL *)url {
+    if (!data.length || data.length > 2 * 1024 * 1024) return;
+    uint8_t first = 0;
+    [data getBytes:&first length:1];
+    if (first != 0x7B && first != 0x5B) return; // JSON object '{' or array '['
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (!json) return;
+    if (collectPlaylistsFromJSON(json, self, nil, nil)) {
+        SGYouTubeLog(@"harvested Spotify playlists from %@", url.path ?: @"spclient");
+        [self postChanged];
     }
 }
 
@@ -605,6 +665,120 @@ static void collectPlaylistsFromJSON(id node,
     return [[self buildBasePlaylistList:NULL] copy];
 }
 
+static NSString *normalizePlaylistURI(NSString *input) {
+    NSString *trimmed = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) return nil;
+    if ([trimmed hasPrefix:@"spotify:playlist:"]) {
+        NSString *pid = [[trimmed substringFromIndex:@"spotify:playlist:".length] componentsSeparatedByString:@"?"].firstObject;
+        return pid.length ? [@"spotify:playlist:" stringByAppendingString:pid] : nil;
+    }
+    NSRange plRange = [trimmed rangeOfString:@"/playlist/"];
+    if (plRange.location != NSNotFound) {
+        NSString *rest = [trimmed substringFromIndex:NSMaxRange(plRange)];
+        NSString *pid = [[rest componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#&"]] firstObject];
+        if (pid.length >= 16) return [@"spotify:playlist:" stringByAppendingString:pid];
+    }
+    return nil;
+}
+
+- (void)addPlaylistByLinkOrURI:(NSString *)input
+                    completion:(void (^)(SGYouTubePlaylistInfo *info, NSString *errorMessage))completion {
+    NSString *uri = normalizePlaylistURI(input);
+    if (!uri.length) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"Paste a Spotify playlist link or spotify:playlist: URI."); });
+        return;
+    }
+    NSDictionary<NSString *, NSString *> *headers = SGCurrentSpclientHeaders();
+    if (!headers.count) {
+        [self noteKnownPlaylistURI:uri name:@"Spotify Playlist" imageURL:nil];
+        [self postChanged];
+        SGYouTubePlaylistInfo *info = [SGYouTubePlaylistInfo new];
+        info.uri = uri;
+        info.name = [self nameForPlaylistURI:uri] ?: @"Spotify Playlist";
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(info, nil); });
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    NSString *addr = [@"https://spclient.wg.spotify.com/context-resolve/v1/" stringByAppendingString:uri];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:addr]];
+    req.timeoutInterval = 5.0;
+    req.allHTTPHeaderFields = headers;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        typeof(self) sc = weakSelf;
+        if (!sc) return;
+        NSString *resolvedName = nil;
+        NSURL *resolvedImg = nil;
+        id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if ([json isKindOfClass:NSDictionary.class]) {
+            NSDictionary *md = [json[@"metadata"] isKindOfClass:NSDictionary.class] ? json[@"metadata"] : json;
+            if ([md[@"name"] isKindOfClass:NSString.class] && [md[@"name"] length]) resolvedName = md[@"name"];
+            else if ([md[@"title"] isKindOfClass:NSString.class] && [md[@"title"] length]) resolvedName = md[@"title"];
+            resolvedImg = imageURLFromDictionary(md);
+        }
+        if (!resolvedName.length) resolvedName = [sc nameForPlaylistURI:uri] ?: @"Spotify Playlist";
+        [sc noteKnownPlaylistURI:uri name:resolvedName imageURL:resolvedImg];
+        [sc postChanged];
+        SGYouTubePlaylistInfo *info = [SGYouTubePlaylistInfo new];
+        info.uri = uri;
+        info.name = resolvedName;
+        info.imageURL = resolvedImg;
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(info, nil); });
+    }] resume];
+}
+
+- (SGYouTubePlaylistInfo *)createLocalPlaylistNamed:(NSString *)name {
+    NSString *clean = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!clean.length) return nil;
+    NSString *uri = [@"spotify:vitrine:playlist:" stringByAppendingString:NSUUID.UUID.UUIDString];
+    [self noteKnownPlaylistURI:uri name:clean imageURL:nil];
+    [self postChanged];
+    SGYouTubePlaylistInfo *info = [SGYouTubePlaylistInfo new];
+    info.uri = uri;
+    info.name = clean;
+    return info;
+}
+
+- (void)fetchSpclientPlaylistsForUsername:(NSString *)username
+                                  headers:(NSDictionary<NSString *, NSString *> *)headers
+                                   byURI:(NSMutableDictionary<NSString *, SGYouTubePlaylistInfo *> *)byURI
+                                baseList:(NSMutableArray<SGYouTubePlaylistInfo *> *)baseList
+                              completion:(void (^)(NSArray<SGYouTubePlaylistInfo *> *))completion {
+    if (!username.length || !headers.count) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion([baseList copy]); });
+        return;
+    }
+    NSString *esc = [username stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet] ?: username;
+    NSArray<NSString *> *urls = @[
+        [NSString stringWithFormat:@"https://spclient.wg.spotify.com/playlist/v2/user/%@/rootlist?decorate=attributes&market=from_token", esc],
+        [NSString stringWithFormat:@"https://spclient.wg.spotify.com/user-profile-view/v3/profile/%@?playlist_limit=50", esc],
+    ];
+    dispatch_group_t grp = dispatch_group_create();
+    __weak typeof(self) weakSelf = self;
+    for (NSString *addr in urls) {
+        dispatch_group_enter(grp);
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:addr]];
+        req.timeoutInterval = 5.0;
+        req.allHTTPHeaderFields = headers;
+        [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+        [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            typeof(self) sc = weakSelf;
+            NSInteger st = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+            id j = (st == 200 && d.length) ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+            if (sc && j) {
+                @synchronized (baseList) {
+                    collectPlaylistsFromJSON(j, sc, byURI, baseList);
+                }
+            }
+            SGYouTubeLog(@"playlist discovery spclient %@ -> HTTP %ld (%lu bytes)", req.URL.path, (long)st, (unsigned long)d.length);
+            dispatch_group_leave(grp);
+        }] resume];
+    }
+    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+        completion([baseList copy]);
+    });
+}
+
 - (void)fetchUserPlaylists:(void (^)(NSArray<SGYouTubePlaylistInfo *> *))completion {
     if (!completion) return;
     NSMutableDictionary<NSString *, SGYouTubePlaylistInfo *> *byURI = nil;
@@ -612,28 +786,40 @@ static void collectPlaylistsFromJSON(id node,
     NSDictionary<NSString *, NSString *> *headers = SGCurrentSpclientHeaders();
     NSString *auth = headers[@"authorization"];
     if (!auth.length) {
+        SGYouTubeLog(@"playlist discovery: no spclient auth headers yet, returning %lu known", (unsigned long)baseList.count);
         dispatch_async(dispatch_get_main_queue(), ^{ completion([baseList copy]); });
         return;
     }
 
     __weak typeof(self) weakSelf = self;
-    void (^fallbackRootlist)(void) = ^{
-        NSMutableURLRequest *rl = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://spclient.wg.spotify.com/user-profile-view/v3/profile/me"]];
-        rl.timeoutInterval = 4.0;
-        rl.allHTTPHeaderFields = headers;
-        [rl setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-        [[NSURLSession.sharedSession dataTaskWithRequest:rl completionHandler:^(NSData *d2, NSURLResponse *r2, NSError *e2) {
-            typeof(self) sc2 = weakSelf;
-            NSInteger s2 = [r2 isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r2).statusCode : 0;
-            id j2 = (s2 == 200 && d2.length) ? [NSJSONSerialization JSONObjectWithData:d2 options:0 error:nil] : nil;
-            if (sc2 && j2) collectPlaylistsFromJSON(j2, sc2, byURI, baseList);
-            dispatch_async(dispatch_get_main_queue(), ^{ completion([baseList copy]); });
+    void (^runSpclientFallback)(void) = ^{
+        typeof(self) sc = weakSelf;
+        if (!sc) return;
+        NSString *uname = SGCurrentSpclientUsername();
+        if (uname.length) {
+            [sc fetchSpclientPlaylistsForUsername:uname headers:headers byURI:byURI baseList:baseList completion:completion];
+            return;
+        }
+        NSMutableURLRequest *meReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://api.spotify.com/v1/me"]];
+        meReq.timeoutInterval = 4.0;
+        [meReq setValue:auth forHTTPHeaderField:@"Authorization"];
+        if (headers[@"client-token"].length) [meReq setValue:headers[@"client-token"] forHTTPHeaderField:@"client-token"];
+        if (headers[@"user-agent"].length) [meReq setValue:headers[@"user-agent"] forHTTPHeaderField:@"User-Agent"];
+        [meReq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+        [[NSURLSession.sharedSession dataTaskWithRequest:meReq completionHandler:^(NSData *md, NSURLResponse *mr, NSError *me) {
+            NSInteger ms = [mr isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)mr).statusCode : 0;
+            id mj = (ms == 200 && md.length) ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
+            NSString *resolvedUser = [mj isKindOfClass:NSDictionary.class] && [mj[@"id"] isKindOfClass:NSString.class] ? mj[@"id"] : nil;
+            SGYouTubeLog(@"playlist discovery /v1/me -> HTTP %ld (user=%@)", (long)ms, resolvedUser ?: @"none");
+            [sc fetchSpclientPlaylistsForUsername:resolvedUser headers:headers byURI:byURI baseList:baseList completion:completion];
         }] resume];
     };
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://api.spotify.com/v1/me/playlists?limit=50"]];
     req.timeoutInterval = 5.0;
     [req setValue:auth forHTTPHeaderField:@"Authorization"];
+    if (headers[@"client-token"].length) [req setValue:headers[@"client-token"] forHTTPHeaderField:@"client-token"];
+    if (headers[@"user-agent"].length) [req setValue:headers[@"user-agent"] forHTTPHeaderField:@"User-Agent"];
     [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
     [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         typeof(self) sc = weakSelf;
@@ -641,11 +827,14 @@ static void collectPlaylistsFromJSON(id node,
         NSInteger status = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
         id json = (status == 200 && data.length) ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSArray *items = [json isKindOfClass:NSDictionary.class] ? json[@"items"] : nil;
+        SGYouTubeLog(@"playlist discovery /v1/me/playlists -> HTTP %ld (%lu items)", (long)status, (unsigned long)([items isKindOfClass:NSArray.class] ? items.count : 0));
         if ([items isKindOfClass:NSArray.class] && items.count) {
-            collectPlaylistsFromJSON(items, sc, byURI, baseList);
+            @synchronized (baseList) {
+                collectPlaylistsFromJSON(items, sc, byURI, baseList);
+            }
             dispatch_async(dispatch_get_main_queue(), ^{ completion([baseList copy]); });
         } else {
-            fallbackRootlist();
+            runSpclientFallback();
         }
     }] resume];
 }

@@ -28,6 +28,7 @@
 #import "Redesigned/NowPlayingBar/NowPlayingBar.h"
 #import "Shared/Player/PlayerEvents.h"
 #import "Player.h"
+#import <objc/message.h>
 
 @interface SPTBarOverlayPresentationTransition : NSObject
 - (id<UIViewControllerContextTransitioning>)transitioningContext;
@@ -341,20 +342,26 @@ static BOOL isVitrineOrEffectView(UIView *v) {
     return [cls hasPrefix:@"SG"] || [cls hasPrefix:@"SGR"];
 }
 
-static id safeCornerConfig(UIView *v) {
-    if (![v respondsToSelector:@selector(cornerConfiguration)]) return nil;
-    @try {
-        return [(id)v cornerConfiguration];
-    } @catch (__unused NSException *e) {
-        return nil;
+static BOOL clearCornerConfigIfRounded(UIView *v) {
+    SEL effSel = NSSelectorFromString(@"effectiveRadiusForCorner:");
+    SEL getSel = NSSelectorFromString(@"cornerConfiguration");
+    SEL setSel = NSSelectorFromString(@"setCornerConfiguration:");
+    if (![v respondsToSelector:setSel] || ![v respondsToSelector:getSel]) return NO;
+    BOOL rounded = v.layer.cornerRadius > 0.1;
+    if (!rounded && [v respondsToSelector:effSel]) {
+        rounded = ((CGFloat (*)(id, SEL, NSUInteger))objc_msgSend)(v, effSel, 1) > 0.1;
     }
-}
-
-static void setSafeCornerConfig(UIView *v, id cfg) {
-    if (![v respondsToSelector:@selector(setCornerConfiguration:)]) return;
-    @try {
-        [(id)v setCornerConfiguration:cfg];
-    } @catch (__unused NSException *e) {}
+    if (!rounded) return NO;
+    Class cfgCls = NSClassFromString(@"UICornerConfiguration");
+    Class radCls = NSClassFromString(@"UICornerRadius");
+    SEL uniformSel = NSSelectorFromString(@"configurationWithUniformRadius:");
+    SEL fixedSel = NSSelectorFromString(@"fixedRadius:");
+    if (![cfgCls respondsToSelector:uniformSel] || ![radCls respondsToSelector:fixedSel]) return NO;
+    id rad = ((id (*)(id, SEL, CGFloat))objc_msgSend)(radCls, fixedSel, 0.0);
+    id zeroCfg = rad ? ((id (*)(id, SEL, id))objc_msgSend)(cfgCls, uniformSel, rad) : nil;
+    if (!zeroCfg) return NO;
+    ((void (*)(id, SEL, id))objc_msgSend)(v, setSel, zeroCfg);
+    return YES;
 }
 
 static void collectFullScreenWrappers(UIView *root, UIWindow *win, int depth, NSMutableSet<UIView *> *out) {
@@ -378,7 +385,7 @@ void SGRPlayerNoteInteractivePull(void) {
 }
 
 static BOOL healPlayerGlassNow(NSString *reason, BOOL forceRebuild) {
-    if (!SGPlayerIsOpen() || sg_activeFollower) return NO;
+    if (!SGPlayerIsOpen() || sg_npvDisappearing || sg_activeFollower) return NO;
     UIWindow *win = (sg_headerHost ?: sg_npvView ?: sg_playerOverlay).window;
     if (!win) return NO;
     UIView *root = sg_playerOverlay.window ? sg_playerOverlay : (sg_npvView.window ? sg_npvView : nil);
@@ -407,7 +414,6 @@ static BOOL healPlayerGlassNow(NSString *reason, BOOL forceRebuild) {
 
     CGFloat fullH = win.bounds.size.height;
     NSMutableArray<NSString *> *fixes = [NSMutableArray array];
-    BOOL idle = (SGPlayerTransitionEnds() == 0);
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -463,17 +469,10 @@ static BOOL healPlayerGlassNow(NSString *reason, BOOL forceRebuild) {
             layer.masksToBounds = NO;
             [fixes addObject:[NSString stringWithFormat:@"%@.cornerRadius", tag]];
         }
-        if (safeCornerConfig(v)) {
-            setSafeCornerConfig(v, nil);
+        if (clearCornerConfigIfRounded(v)) {
+            v.clipsToBounds = NO;
+            layer.masksToBounds = NO;
             [fixes addObject:[NSString stringWithFormat:@"%@.cornerConfig", tag]];
-        }
-    }
-    if (idle && !hasAnimations && sg_playerOverlay.superview) {
-        for (UIView *sub in [sg_playerOverlay.superview.subviews copy]) {
-            if ([NSStringFromClass(sub.class) containsString:@"Replicant"]) {
-                [sub removeFromSuperview];
-                [fixes addObject:@"orphanedReplicant"];
-            }
         }
     }
     [CATransaction commit];
@@ -770,6 +769,8 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
 
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
+    sg_healGen++;
+    sg_interactivePullAt = 0;
     sg_npvDisappearing = NO;
 }
 

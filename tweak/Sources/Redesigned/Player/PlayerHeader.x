@@ -64,6 +64,8 @@ static void pressFrom(UIControl *control, BOOL throughMenu) {
     [control addTarget:press action:@selector(up:) forControlEvents:throughMenu ? up : up | UIControlEventTouchCancel];
 }
 
+static void applyHeaderTitleVisibility(UIView *host, BOOL hidden, BOOL animated);
+
 // `identifiers` holds, for each button, the identifiers it may carry, the first found winning. `watchMenu` hands the ⋯
 // to PlayerMenu.m, which opens the system menu from it: the ordinary player's, or the AI DJ's under a kind of its own.
 static void glassInside(UIViewController *unit, NSArray<NSArray<NSString *> *> *identifiers, const void **findKeys, void (*watchMenu)(UIView *)) {
@@ -107,7 +109,7 @@ static void glassInside(UIViewController *unit, NSArray<NSArray<NSString *> *> *
     if (found > 0) SGRPlayerNoteHeaderHost(host);
     if (watchMenu == SGRPlayerMenuWatch) {
         sg_ordinaryHeaderHost = host;
-        if (sg_headerTitleHidden) SGRPlayerSetHeaderTitleHidden(YES, NO);
+        applyHeaderTitleVisibility(host, sg_headerTitleHidden, NO);
     }
 
     static NSMutableSet<NSString *> *logged;
@@ -128,49 +130,85 @@ UIView *SGRPlayerHeaderHostView(void) {
     return sg_ordinaryHeaderHost;
 }
 
-static BOOL viewHoldsHeaderCircle(UIView *v) {
-    return objc_getAssociatedObject(v, &kGlassKey) != nil ||
-           SGRFindByIdentifier(v, @"now-playing-minimize-button", &kCloseKey) != nil ||
-           SGRFindByIdentifier(v, @"Context menu", &kMoreKey) != nil;
+static BOOL isVitrineHeaderSubview(UIView *v) {
+    NSString *cls = NSStringFromClass(v.class);
+    return [cls hasPrefix:@"SGR"] || [cls hasPrefix:@"SG"];
 }
 
-static UIView *middleHeaderViewIn(UIView *host) {
-    if (!host) return nil;
-    UIView *container = host;
-    if (host.subviews.count == 1 && [host.subviews.firstObject isKindOfClass:UIStackView.class]) {
-        container = host.subviews.firstObject;
-    }
-    CGFloat midX = CGRectGetMidX(container.bounds);
-    UIView *best = nil;
-    CGFloat bestDist = CGFLOAT_MAX;
-    for (UIView *sub in container.subviews) {
-        NSString *cls = NSStringFromClass(sub.class);
-        if ([cls hasPrefix:@"SGR"] || [cls hasPrefix:@"SG"]) continue;
-        if (sub.bounds.size.width < 10) continue;
-        // Skip the close / more buttons and any arranged wrapper containing them.
-        if (objc_getAssociatedObject(sub, &kGlassKey)) continue;
-        CGFloat d = fabs(CGRectGetMidX(sub.frame) - midX);
-        if (CGRectGetMidX(sub.frame) > CGRectGetWidth(container.bounds) * 0.25 &&
-            CGRectGetMidX(sub.frame) < CGRectGetWidth(container.bounds) * 0.75 &&
-            !viewHoldsHeaderCircle(sub) && d < bestDist) {
-            bestDist = d;
-            best = sub;
+static BOOL viewContainsButton(UIView *root, UIView *closeBtn, UIView *moreBtn) {
+    if (!root) return NO;
+    if (root == closeBtn || root == moreBtn) return YES;
+    if (closeBtn && [closeBtn isDescendantOfView:root]) return YES;
+    if (moreBtn && [moreBtn isDescendantOfView:root]) return YES;
+    return NO;
+}
+
+static NSArray<UIView *> *headerTitleTargetsIn(UIView *host) {
+    if (!host) return @[];
+    UIView *closeBtn = SGRFindByIdentifier(host, @"now-playing-minimize-button", &kCloseKey)
+        ?: SGRFindByIdentifier(host, @"mobile-nowplaying-close-button", &kCloseKey);
+    UIView *moreBtn = SGRFindByIdentifier(host, @"Context menu", &kMoreKey);
+
+    NSMutableArray<UIView *> *targets = [NSMutableArray array];
+    __block UIStackView *row = nil;
+    SGForEachView(host, ^(UIView *v) {
+        if (!row && !isVitrineHeaderSubview(v) && [v isKindOfClass:UIStackView.class] && SGIsRow(v)) {
+            row = (UIStackView *)v;
+        }
+    });
+    if (row) {
+        for (UIView *sub in row.arrangedSubviews) {
+            if (isVitrineHeaderSubview(sub)) continue;
+            if (viewContainsButton(sub, closeBtn, moreBtn)) continue;
+            if (![targets containsObject:sub]) [targets addObject:sub];
         }
     }
-    return best;
+
+    CGFloat w = host.bounds.size.width;
+    if (w > 1) {
+        SGForEachView(host, ^(UIView *v) {
+            if (isVitrineHeaderSubview(v)) return;
+            if (closeBtn && (v == closeBtn || [v isDescendantOfView:closeBtn])) return;
+            if (moreBtn && (v == moreBtn || [v isDescendantOfView:moreBtn])) return;
+            if (![v isKindOfClass:UILabel.class] && !SGClassNamed(v.class, @"MarqueeLabel")) return;
+            for (UIView *existing in targets) {
+                if (v == existing || [v isDescendantOfView:existing]) return;
+            }
+            CGFloat midX = CGRectGetMidX([v convertRect:v.bounds toView:host]);
+            if (midX >= w * 0.18 && midX <= w * 0.82) {
+                [targets addObject:v];
+            }
+        });
+    }
+    return targets;
+}
+
+static void applyHeaderTitleVisibility(UIView *host, BOOL hidden, BOOL animated) {
+    if (!host) return;
+    NSArray<UIView *> *targets = headerTitleTargetsIn(host);
+    if (!targets.count) return;
+    CGFloat target = hidden ? 0.0 : 1.0;
+    BOOL needsUpdate = NO;
+    for (UIView *v in targets) {
+        if (fabs(v.alpha - target) >= 0.01 || v.userInteractionEnabled == hidden) {
+            needsUpdate = YES;
+            break;
+        }
+    }
+    if (!needsUpdate) return;
+    void (^apply)(void) = ^{
+        for (UIView *v in targets) {
+            v.alpha = target;
+            v.userInteractionEnabled = !hidden;
+        }
+    };
+    if (animated && host.window) SGRAnimate(SGRMotionFade, apply, nil);
+    else apply();
 }
 
 void SGRPlayerSetHeaderTitleHidden(BOOL hidden, BOOL animated) {
     sg_headerTitleHidden = hidden;
-    UIView *host = sg_ordinaryHeaderHost;
-    if (!host) return;
-    UIView *mid = middleHeaderViewIn(host);
-    if (!mid) return;
-    CGFloat target = hidden ? 0.0 : 1.0;
-    if (fabs(mid.alpha - target) < 0.01) return;
-    void (^apply)(void) = ^{ mid.alpha = target; };
-    if (animated && host.window) SGRAnimate(SGRMotionFade, apply, nil);
-    else apply();
+    applyHeaderTitleVisibility(sg_ordinaryHeaderHost, hidden, animated);
 }
 
 %hook _TtC20NowPlaying_ModesImpl18HeaderElementsUnit

@@ -49,3 +49,6 @@ CGFloat SGRNowPlayingStripHeight(void);
 // The Jam strip in `host`'s coordinates, through any transform between them (the minimized tab bar's row moves the
 // bar by one); CGRectNull outside a Jam or when the strip is not inside `host`.
 CGRect SGRNowPlayingStripFrameIn(UIView *host);
+// Called synchronously at the end of styleNowPlayingBar and SGRNowPlayingBarFollowTabBar,
+// inside TabBar.x's spring animation block when minimizing/expanding.
+void SGRNowPlayingBarSetLayoutHook(void (^hook)(UIViewController *container, UIView *cardGlass));

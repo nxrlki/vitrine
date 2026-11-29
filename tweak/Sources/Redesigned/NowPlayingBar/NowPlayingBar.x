@@ -47,6 +47,11 @@ static __weak UIView *sg_progress;
 static __weak UIViewController *sg_container;
 // The container's view while it stands in the minimized tab bar's row, below the page that holds it.
 static __weak UIView *sg_inline;
+static void (^sg_layoutHook)(UIViewController *container, UIView *cardGlass);
+
+void SGRNowPlayingBarSetLayoutHook(void (^hook)(UIViewController *container, UIView *cardGlass)) {
+    sg_layoutHook = [hook copy];
+}
 
 CGRect SGRNowPlayingCardFrameIn(UIView *host, CGFloat *radius) {
     UIView *glass = sg_cardGlass;
@@ -521,10 +526,12 @@ static void placeInline(UIViewController *container) {
 
 void SGRNowPlayingBarFollowTabBar(void) {
     UIViewController *container = sg_container;
-    if (!container.isViewLoaded) return;
-    placeInline(container);
-    [container.view setNeedsLayout];
-    [container.view layoutIfNeeded];
+    if (container.isViewLoaded) {
+        placeInline(container);
+        [container.view setNeedsLayout];
+        [container.view layoutIfNeeded];
+    }
+    if (sg_layoutHook) sg_layoutHook(container, sg_cardGlass);
     SGRSnackbarFollowNowPlayingBar();
     SGRTooltipFollowNowPlayingBar();
 }
@@ -698,6 +705,7 @@ static void styleNowPlayingBar(UIViewController *container) {
     placeStripGlass(container.view, strip, frame, stripAbove);
 
     SGRGlassFilm(container.view, &kTintKey, glass, radius);
+    if (sg_layoutHook) sg_layoutHook(container, glass);
 
     static dispatch_once_t once;
     dispatch_once(&once, ^{

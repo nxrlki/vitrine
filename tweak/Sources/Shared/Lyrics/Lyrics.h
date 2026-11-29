@@ -172,6 +172,10 @@ BOOL SGKaraokeLooking(NSString *trackID);
 void SGSpclientHeaders(void (^use)(NSDictionary<NSString *, NSString *> *headers));
 // Returns captured spclient headers immediately if available, or nil without waiting.
 NSDictionary<NSString *, NSString *> *SGCurrentSpclientHeaders(void);
+// Passively captured Spotify username from spclient requests, if seen yet.
+NSString *SGCurrentSpclientUsername(void);
+// Registers a read-only background tap for Spotify JSON responses (rootlist, library, playlists, pathfinder, user-profile-view).
+void SGRegisterSpclientJSONTap(void (^tap)(NSURL *url, NSData *data));
 // Asks spclient for a track's lyrics once, with the headers of Spotify's own requests, for when no
 // page of Spotify's has asked for them, e.g. with the app in the background.
 void SGKaraokeRequestLyrics(NSString *trackID);

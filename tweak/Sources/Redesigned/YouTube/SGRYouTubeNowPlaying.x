@@ -353,6 +353,7 @@ static UIView *makeAirPlayRoutePicker(void) {
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.clipsToBounds = YES;
     self.layer.cornerRadius = kCardRadius;
     self.layer.cornerCurve = kCACornerCurveContinuous;
 
@@ -382,14 +383,14 @@ static UIView *makeAirPlayRoutePicker(void) {
     _routePicker = makeAirPlayRoutePicker();
     [_routeHolder addSubview:_routePicker];
 
-    _routeGlyph = [[SGRGlyphView alloc] initWithSymbol:@"airplayaudio" pointSize:20 weight:UIImageSymbolWeightRegular];
+    _routeGlyph = [[SGRGlyphView alloc] initWithSymbol:@"airplayaudio" pointSize:18 weight:UIImageSymbolWeightRegular];
     _routeGlyph.userInteractionEnabled = NO;
     _routeGlyph.isAccessibilityElement = NO;
     _routeGlyph.tintColor = SGRSecondary();
     [_routeHolder addSubview:_routeGlyph];
     [self addSubview:_routeHolder];
 
-    _playBtn = [SGRYTGlyphButton buttonWithSymbol:@"play.fill" pointSize:20 weight:UIImageSymbolWeightRegular label:@"Play or Pause"];
+    _playBtn = [SGRYTGlyphButton buttonWithSymbol:@"play.fill" pointSize:19 weight:UIImageSymbolWeightSemibold label:@"Play or Pause"];
     _playBtn.onTap = ^{
         BOOL wasPaused = [[SGYouTubeTransport shared] isPaused];
         SGPlayFeedback(wasPaused ? SGFeedbackPlay : SGFeedbackPause);
@@ -398,13 +399,13 @@ static UIView *makeAirPlayRoutePicker(void) {
     [self addSubview:_playBtn];
 
     _progressTrack = [UIView new];
-    _progressTrack.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
+    _progressTrack.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.20];
     _progressTrack.layer.cornerRadius = 1.0;
     _progressTrack.clipsToBounds = YES;
     [self addSubview:_progressTrack];
 
     _progressFill = [UIView new];
-    _progressFill.backgroundColor = UIColor.whiteColor;
+    _progressFill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.92];
     [_progressTrack addSubview:_progressFill];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openPlayer)];
@@ -522,6 +523,9 @@ static UIView *makeAirPlayRoutePicker(void) {
     CGRect b = self.bounds;
     CGFloat h = b.size.height;
     CGFloat w = b.size.width;
+    if (w < 40.0 || h < 20.0) return;
+
+    self.layer.cornerRadius = MIN(kCardRadius, h * 0.5);
     BOOL inRow = SGRTabBarMinimized();
     BOOL hideConnect = SGFlag(SGRHideBarConnect, NO) || (inRow && !SGHidden(SGRKeyBarInlineConnect));
 
@@ -529,21 +533,23 @@ static UIView *makeAirPlayRoutePicker(void) {
     _artwork.layer.cornerRadius = 20.0;
     _artwork.layer.cornerCurve = kCACornerCurveContinuous;
 
-    CGFloat btnW = 40.0;
+    CGFloat btnW = 36.0;
     CGFloat rightEdge = w - 8.0;
     _playBtn.frame = CGRectMake(rightEdge - btnW, round((h - 40.0) * 0.5), btnW, 40.0);
     rightEdge = CGRectGetMinX(_playBtn.frame) - 2.0;
 
-    _routeHolder.hidden = hideConnect;
+    _routeHolder.hidden = NO;
+    _routeHolder.frame = CGRectMake(rightEdge - 34.0, round((h - 40.0) * 0.5), 34.0, 40.0);
+    _routePicker.frame = _routeHolder.bounds;
+    _routeGlyph.center = CGPointMake(CGRectGetMidX(_routeHolder.bounds), CGRectGetMidY(_routeHolder.bounds));
+    _routeHolder.alpha = hideConnect ? 0.0 : 1.0;
+    _routeHolder.userInteractionEnabled = !hideConnect;
     if (!hideConnect) {
-        _routeHolder.frame = CGRectMake(rightEdge - 36.0, round((h - 40.0) * 0.5), 36.0, 40.0);
-        _routePicker.frame = _routeHolder.bounds;
-        _routeGlyph.center = CGPointMake(CGRectGetMidX(_routeHolder.bounds), CGRectGetMidY(_routeHolder.bounds));
         rightEdge = CGRectGetMinX(_routeHolder.frame) - 4.0;
     }
 
     CGFloat textX = CGRectGetMaxX(_artwork.frame) + 8.0;
-    CGFloat textW = MAX(20.0, rightEdge - textX);
+    CGFloat textW = MAX(20.0, rightEdge - textX - 4.0);
     CGFloat titleH = ceil(_titleLabel.font.lineHeight);
     CGFloat artistH = ceil(_artistLabel.font.lineHeight);
     BOOL two = !inRow && _artistLabel.text.length > 0;
@@ -551,11 +557,12 @@ static UIView *makeAirPlayRoutePicker(void) {
     CGFloat top = round((h - titleH - (two ? artistH - shared : 0.0)) * 0.5);
     _titleLabel.frame = CGRectMake(textX, top, textW, titleH);
     _artistLabel.frame = CGRectMake(textX, top + titleH - shared, textW, artistH);
+    _artistLabel.hidden = NO;
     _artistLabel.alpha = two ? 1.0 : 0.0;
-    _artistLabel.hidden = !two;
 
-    CGFloat progW = inRow ? MAX(0.0, rightEdge - 52.0 - 4.0) : MAX(0.0, w - 160.0);
-    _progressTrack.frame = CGRectMake(52.0, h - 6.0, progW, 2.0);
+    CGFloat maxTrackW = MAX(0.0, rightEdge - textX - 6.0);
+    CGFloat progW = inRow ? maxTrackW : MAX(0.0, MIN(maxTrackW, w - 160.0));
+    _progressTrack.frame = CGRectMake(textX, h - 5.0, progW, 2.0);
     [self updateProgress];
 }
 
@@ -2385,10 +2392,10 @@ static SGRYouTubeBarCard *barCardIn(UIView *host) {
     return card;
 }
 
-static void syncYouTubeMiniBar(void) {
+static void syncYouTubeMiniBarWithContainer(UIViewController *container, UIView *cardGlass) {
     SGYouTubeTransport *xt = [SGYouTubeTransport shared];
     BOOL ytActive = xt.active;
-    UIViewController *container = sg_npbContainer;
+    if (!container) container = sg_npbContainer;
     UIView *containerView = container.viewIfLoaded;
     UIView *barChildView = container.childViewControllers.firstObject.viewIfLoaded;
 
@@ -2405,8 +2412,15 @@ static void syncYouTubeMiniBar(void) {
         return;
     }
 
+    CGRect cardRect = CGRectNull;
     CGFloat radius = kCardRadius;
-    CGRect cardRect = containerView.window ? SGRNowPlayingCardFrameIn(containerView, &radius) : CGRectNull;
+    if (cardGlass && cardGlass.superview == containerView && cardGlass.window) {
+        cardRect = cardGlass.frame;
+        radius = MIN(kCardRadius, cardRect.size.height * 0.5);
+    } else if (containerView.window) {
+        cardRect = SGRNowPlayingCardFrameIn(containerView, &radius);
+    }
+
     if (!CGRectIsNull(cardRect) && cardRect.size.width > 80 && cardRect.size.height > 30) {
         sg_floatingBarCard.hidden = YES;
         if (barChildView) {
@@ -2418,9 +2432,12 @@ static void syncYouTubeMiniBar(void) {
         card.layer.cornerRadius = radius;
         if (card.superview != containerView) [containerView addSubview:card];
         [containerView bringSubviewToFront:card];
-        if (!CGRectEqualToRect(card.frame, cardRect)) card.frame = cardRect;
+        BOOL frameChanged = !CGRectEqualToRect(card.frame, cardRect);
+        if (frameChanged) card.frame = cardRect;
         card.hidden = NO;
         [card syncWithTransport];
+        [card setNeedsLayout];
+        [card layoutIfNeeded];
         return;
     }
 
@@ -2450,11 +2467,9 @@ static void syncYouTubeMiniBar(void) {
         CGRect barRow = SGRTabBarGlassRow(rootView);
         UIEdgeInsets safe = rootView.safeAreaInsets;
         if (!CGRectIsNull(barRow) && barRow.size.width > 120) {
-            target = CGRectMake(barRow.origin.x,
-                                rootView.bounds.size.height - MAX(safe.bottom, 20.0) - 62.0 - 66.0,
-                                barRow.size.width, 56.0);
+            target = CGRectMake(barRow.origin.x, CGRectGetMinY(barRow) - 8.0 - 56.0, barRow.size.width, 56.0);
         } else {
-            target = CGRectMake(21.0, rootView.bounds.size.height - MAX(safe.bottom, 20.0) - 62.0 - 66.0,
+            target = CGRectMake(21.0, rootView.bounds.size.height - MAX(safe.bottom, 20.0) - 62.0 - 64.0,
                                 MAX(180.0, rootView.bounds.size.width - 42.0), 56.0);
         }
     }
@@ -2462,10 +2477,16 @@ static void syncYouTubeMiniBar(void) {
     if (sg_floatingBarCard.superview != rootView) [rootView addSubview:sg_floatingBarCard];
     [rootView bringSubviewToFront:sg_floatingBarCard];
     sg_floatingBarCard.hidden = NO;
-    SGRAnimate(SGRMotionBar, ^{
-        if (!CGRectEqualToRect(sg_floatingBarCard.frame, target)) sg_floatingBarCard.frame = target;
-    }, nil);
+    if (!CGRectEqualToRect(sg_floatingBarCard.frame, target)) {
+        sg_floatingBarCard.frame = target;
+    }
     [sg_floatingBarCard syncWithTransport];
+    [sg_floatingBarCard setNeedsLayout];
+    [sg_floatingBarCard layoutIfNeeded];
+}
+
+static void syncYouTubeMiniBar(void) {
+    syncYouTubeMiniBarWithContainer(sg_npbContainer, nil);
 }
 
 %hook _TtC18NowPlaying_BarImpl36NowPlayingBarContainerViewController
@@ -2476,16 +2497,13 @@ static void syncYouTubeMiniBar(void) {
 }
 %end
 
-%hook _TtC23NavigationUI_TabBarImpl19TabBarContainerImpl
-- (void)viewDidLayoutSubviews {
-    %orig;
-    if ([SGYouTubeTransport shared].active) syncYouTubeMiniBar();
-}
-%end
-
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
+    SGRNowPlayingBarSetLayoutHook(^(UIViewController *c, UIView *g) {
+        if (c) sg_npbContainer = c;
+        syncYouTubeMiniBarWithContainer(c ?: sg_npbContainer, g);
+    });
     [NSNotificationCenter.defaultCenter addObserverForName:SGYouTubeTransportStateDidChangeNotification object:nil queue:nil
                                                 usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ syncYouTubeMiniBar(); });

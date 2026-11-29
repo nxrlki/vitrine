@@ -590,7 +590,7 @@ static void layoutBrowseSearchButton(UIView *root) {
 
 #pragma mark - Unified Spotify | YouTube Toggle in Search Results Header
 
-static char kSearchInsetDeltaKey, kSearchOrigYKey, kSearchHostWatchedKey;
+static char kSearchInsetDeltaKey, kSearchBarRefKey, kFiltersRefKey, kOrigAddSafeTopKey, kSearchHostWatchedKey;
 static const CGFloat kScopeBandHeight = 44.0; // 6pt top + 32pt segment + 6pt bottom
 
 @interface SGRHeaderUnifiedState : NSObject
@@ -689,49 +689,54 @@ static NSString *ytExtractQueryFromHeader(UIView *headerView) {
 
 @end
 
-static void adjustSearchContentInHost(UIView *hostView, UIView *headerView,
-                                      UIView *scopeBackdrop, UIView *scopeSegment, UIView *resultsView,
-                                      CGFloat headerBottom, CGFloat bandHeight) {
-    CGFloat hostH = hostView.bounds.size.height;
-    for (UIView *sub in hostView.subviews) {
-        if (sub == headerView || sub == scopeBackdrop || sub == scopeSegment || sub == resultsView) continue;
-        if (sub.frame.origin.y >= headerBottom - 6.0 && sub.bounds.size.height > 120.0) {
-            NSNumber *origY = objc_getAssociatedObject(sub, &kSearchOrigYKey);
-            if (!origY) {
-                origY = @(sub.frame.origin.y);
-                objc_setAssociatedObject(sub, &kSearchOrigYKey, origY, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            CGFloat targetY = origY.doubleValue + bandHeight;
-            CGFloat targetH = MAX(0.0, hostH - targetY);
-            if (fabs(sub.frame.origin.y - targetY) > 0.5 || fabs(sub.frame.size.height - targetH) > 0.5) {
-                sub.frame = CGRectMake(sub.frame.origin.x, targetY, sub.frame.size.width, targetH);
-            }
-            continue;
+static void adjustSearchContentForHeaderVC(UIViewController *headerVC,
+                                           UIView *hostView,
+                                           UIView *headerView,
+                                           CGFloat bandHeight) {
+    UIViewController *parentVC = headerVC.parentViewController;
+    for (UIViewController *child in parentVC.childViewControllers) {
+        if (child == headerVC) continue;
+        NSNumber *origTopObj = objc_getAssociatedObject(child, &kOrigAddSafeTopKey);
+        if (!origTopObj) {
+            origTopObj = @(child.additionalSafeAreaInsets.top);
+            objc_setAssociatedObject(child, &kOrigAddSafeTopKey, origTopObj, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        CGFloat targetTop = origTopObj.doubleValue + bandHeight;
+        if (fabs(child.additionalSafeAreaInsets.top - targetTop) > 0.5) {
+            [UIView performWithoutAnimation:^{
+                UIEdgeInsets ins = child.additionalSafeAreaInsets;
+                ins.top = targetTop;
+                child.additionalSafeAreaInsets = ins;
+            }];
+        }
+    }
+
+    for (UIView *sub in hostView.subviews) {
+        if (sub == headerView) continue;
         SGForEachView(sub, ^(UIView *v) {
             if (![v isKindOfClass:UIScrollView.class]) return;
             UIScrollView *sv = (UIScrollView *)v;
             if (sv.bounds.size.height < 120.0 || [sv isDescendantOfView:headerView]) return;
             if (sv.contentSize.width > sv.bounds.size.width + 20.0 && sv.contentSize.height <= sv.bounds.size.height) return;
+            if (sv.contentInsetAdjustmentBehavior != UIScrollViewContentInsetAdjustmentNever) return;
 
             NSNumber *applied = objc_getAssociatedObject(sv, &kSearchInsetDeltaKey);
             CGFloat prevDelta = applied ? applied.doubleValue : 0.0;
-            BOOL spotifyResetInset = (bandHeight > 0.5 && prevDelta > 0.5 && sv.contentInset.top < headerBottom + bandHeight * 0.5);
-
-            if (fabs(prevDelta - bandHeight) > 0.5 || spotifyResetInset) {
-                CGFloat baseTop = spotifyResetInset ? sv.contentInset.top : (sv.contentInset.top - prevDelta);
-                CGFloat newTop = baseTop + bandHeight;
+            if (fabs(prevDelta - bandHeight) > 0.5) {
+                CGFloat newTop = sv.contentInset.top - prevDelta + bandHeight;
                 BOOL wasAtTop = (!sv.isDragging && !sv.isDecelerating && sv.contentOffset.y <= -sv.contentInset.top + 8.0);
                 objc_setAssociatedObject(sv, &kSearchInsetDeltaKey, @(bandHeight), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                UIEdgeInsets ins = sv.contentInset;
-                ins.top = newTop;
-                sv.contentInset = ins;
-                UIEdgeInsets ind = sv.verticalScrollIndicatorInsets;
-                ind.top = newTop;
-                sv.verticalScrollIndicatorInsets = ind;
-                if (wasAtTop) {
-                    sv.contentOffset = CGPointMake(sv.contentOffset.x, -newTop);
-                }
+                [UIView performWithoutAnimation:^{
+                    UIEdgeInsets ins = sv.contentInset;
+                    ins.top = newTop;
+                    sv.contentInset = ins;
+                    UIEdgeInsets ind = sv.verticalScrollIndicatorInsets;
+                    ind.top = newTop;
+                    sv.verticalScrollIndicatorInsets = ind;
+                    if (wasAtTop) {
+                        sv.contentOffset = CGPointMake(sv.contentOffset.x, -newTop);
+                    }
+                }];
             }
         });
     }
@@ -749,9 +754,7 @@ static void layoutUnifiedHeader(UIViewController *headerVC) {
             state.scopeBackdrop.hidden = YES;
             state.resultsView.hidden = YES;
             state.youtubeMode = NO;
-            CGRect headerFrame = [headerView.superview convertRect:headerView.frame toView:hostView];
-            adjustSearchContentInHost(hostView, headerView, state.scopeBackdrop, state.scopeSegment, state.resultsView,
-                                      CGRectGetMaxY(headerFrame), 0.0);
+            adjustSearchContentForHeaderVC(headerVC, hostView, headerView, 0.0);
         }
         return;
     }
@@ -828,32 +831,41 @@ static void layoutUnifiedHeader(UIViewController *headerVC) {
     state.scopeBackdrop.hidden = NO;
 
     CGRect headerFrame = [headerView.superview convertRect:headerView.frame toView:hostView];
-    CGFloat headerBottom = CGRectGetMaxY(headerFrame);
+    UIView *searchBar = SGRFindByIdentifier(headerView, @"SearchBarSearch", &kSearchBarRefKey);
+    CGFloat anchorBottom = (searchBar && searchBar.bounds.size.height > 10.0)
+        ? CGRectGetMaxY([searchBar.superview convertRect:searchBar.frame toView:hostView])
+        : CGRectGetMaxY(headerFrame);
+    UIView *filters = SGRFindByIdentifier(headerView, SGRSearchFiltersIdentifier, &kFiltersRefKey);
+    if (filters && !filters.hidden && filters.alpha > 0.05 && filters.bounds.size.height > 12.0) {
+        CGFloat filtersBottom = CGRectGetMaxY([filters.superview convertRect:filters.frame toView:hostView]);
+        anchorBottom = MAX(anchorBottom, filtersBottom);
+    }
+
     CGFloat segH = 32.0;
     CGFloat segW = 176.0;
-    CGFloat segY = headerBottom + 6.0;
+    CGFloat segY = round(anchorBottom + 8.0);
     CGRect segFrame = CGRectMake(round((hostView.bounds.size.width - segW) * 0.5), segY, segW, segH);
-    if (!CGRectEqualToRect(state.scopeSegment.frame, segFrame)) {
-        state.scopeSegment.frame = segFrame;
-    }
-
-    CGFloat scopeBottom = headerBottom + kScopeBandHeight;
+    CGFloat scopeBottom = segY + segH + 6.0;
     CGRect backdropFrame = CGRectMake(0, 0, hostView.bounds.size.width, scopeBottom + 8.0);
-    if (!CGRectEqualToRect(state.scopeBackdrop.frame, backdropFrame)) {
-        state.scopeBackdrop.frame = backdropFrame;
+    CGRect resFrame = CGRectMake(0, scopeBottom, hostView.bounds.size.width, MAX(0, hostView.bounds.size.height - scopeBottom));
+
+    [UIView performWithoutAnimation:^{
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        state.backdropGrad.frame = state.scopeBackdrop.bounds;
+        if (!CGRectEqualToRect(state.scopeSegment.frame, segFrame)) {
+            state.scopeSegment.frame = segFrame;
+        }
+        if (!CGRectEqualToRect(state.scopeBackdrop.frame, backdropFrame)) {
+            state.scopeBackdrop.frame = backdropFrame;
+            state.backdropGrad.frame = state.scopeBackdrop.bounds;
+        }
+        if (!CGRectEqualToRect(state.resultsView.frame, resFrame)) {
+            state.resultsView.frame = resFrame;
+        }
         [CATransaction commit];
-    }
+    }];
 
-    CGRect resFrame = CGRectMake(0, scopeBottom, hostView.bounds.size.width, MAX(0, hostView.bounds.size.height - scopeBottom));
-    if (!CGRectEqualToRect(state.resultsView.frame, resFrame)) {
-        state.resultsView.frame = resFrame;
-    }
-
-    adjustSearchContentInHost(hostView, headerView, state.scopeBackdrop, state.scopeSegment, state.resultsView,
-                              headerBottom, kScopeBandHeight);
+    adjustSearchContentForHeaderVC(headerVC, hostView, headerView, kScopeBandHeight);
 
     [hostView bringSubviewToFront:state.scopeBackdrop];
     if (state.youtubeMode) [hostView bringSubviewToFront:state.resultsView];
@@ -869,14 +881,7 @@ static void layoutUnifiedHeader(UIViewController *headerVC) {
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    __weak UIViewController *weakSelf = (UIViewController *)self;
     layoutUnifiedHeader((UIViewController *)self);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (weakSelf) layoutUnifiedHeader(weakSelf);
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (weakSelf) layoutUnifiedHeader(weakSelf);
-    });
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
