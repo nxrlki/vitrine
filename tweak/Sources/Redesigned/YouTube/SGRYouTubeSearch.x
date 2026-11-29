@@ -175,7 +175,21 @@ static void ytLoadCellThumb(UIImageView *iv, NSURL *url, NSString *videoID) {
                                            handler:^(__kindof UIAction *action) {
         if (weakSelf.candidate) [[SGYouTubeTransport shared] addCandidateToQueue:weakSelf.candidate];
     }];
-    _moreButton.menu = [UIMenu menuWithTitle:@"" children:@[playNow, playNext, addQueue]];
+    UIAction *saveLiked = [UIAction actionWithTitle:@"Save to Liked Songs"
+                                              image:[UIImage systemImageNamed:@"heart"]
+                                         identifier:nil
+                                            handler:^(__kindof UIAction *action) {
+        if (weakSelf.candidate) {
+            [[SGYouTubePlaylistStore shared] addCandidate:weakSelf.candidate toPlaylist:SGYouTubeLikedSongsURI playlistName:@"Liked Songs" atTop:YES completion:nil];
+        }
+    }];
+    UIAction *addPlaylist = [UIAction actionWithTitle:@"Add to Playlist…"
+                                                image:[UIImage systemImageNamed:@"plus.circle"]
+                                           identifier:nil
+                                              handler:^(__kindof UIAction *action) {
+        if (weakSelf.candidate) SGRPresentYouTubePlaylistPicker(weakSelf.candidate, nil);
+    }];
+    _moreButton.menu = [UIMenu menuWithTitle:@"" children:@[playNow, playNext, addQueue, saveLiked, addPlaylist]];
 }
 
 @end

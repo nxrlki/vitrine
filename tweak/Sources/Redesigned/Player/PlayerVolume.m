@@ -71,6 +71,8 @@ static UIImageView *glyph(NSString *symbol) {
     BOOL _held;
     CFTimeInterval _lastPush;
     NSHashTable<UIGestureRecognizer *> *_suspended;
+    id _routeObserver;
+    id _resetObserver;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -100,11 +102,32 @@ static UIImageView *glyph(NSString *symbol) {
     [self addSubview:_quiet];
     [self addSubview:_loud];
 
-    _value = AVAudioSession.sharedInstance.outputVolume;
+    _value = [self bestSystemVolume];
     [AVAudioSession.sharedInstance addObserver:self forKeyPath:@"outputVolume" options:NSKeyValueObservingOptionNew
                                        context:&kSessionContext];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshFromSystem)
                                                name:UIApplicationDidBecomeActiveNotification object:nil];
+    __weak SGRVolumeRow *weakSelf = self;
+    // Posted on audio session thread: observer uses queue:nil and hops to main (AGENTS.md).
+    _routeObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf refreshFromSystem];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf refreshFromSystem];
+            });
+        });
+    }];
+    _resetObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGRVolumeRow *sc = weakSelf;
+            if (!sc) return;
+            @try { [AVAudioSession.sharedInstance removeObserver:sc forKeyPath:@"outputVolume" context:&kSessionContext]; } @catch (__unused NSException *e) {}
+            [AVAudioSession.sharedInstance addObserver:sc forKeyPath:@"outputVolume" options:NSKeyValueObservingOptionNew context:&kSessionContext];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [sc refreshFromSystem];
+            });
+        });
+    }];
 
     self.isAccessibilityElement = YES;
     self.accessibilityLabel = @"Volume";
@@ -114,8 +137,12 @@ static UIImageView *glyph(NSString *symbol) {
 
 - (void)dealloc {
     [self restoreAncestorGestures];
+    if (_routeObserver) [NSNotificationCenter.defaultCenter removeObserver:_routeObserver];
+    if (_resetObserver) [NSNotificationCenter.defaultCenter removeObserver:_resetObserver];
     [NSNotificationCenter.defaultCenter removeObserver:self];
-    [AVAudioSession.sharedInstance removeObserver:self forKeyPath:@"outputVolume" context:&kSessionContext];
+    @try {
+        [AVAudioSession.sharedInstance removeObserver:self forKeyPath:@"outputVolume" context:&kSessionContext];
+    } @catch (__unused NSException *e) {}
 }
 
 // The volume view builds its slider itself and may replace it, so the one it has now is looked for each time.
@@ -144,17 +171,30 @@ static UIImageView *glyph(NSString *symbol) {
     dispatch_async(dispatch_get_main_queue(), ^{ [self refreshFromSystem]; });
 }
 
+- (CGFloat)bestSystemVolume {
+    CGFloat sess = AVAudioSession.sharedInstance.outputVolume;
+    UISlider *slider = [self systemSlider];
+    CGFloat sl = slider ? slider.value : -1.0;
+    // Never let an uninitialized 0.0 MPVolumeSlider override a valid AVAudioSession outputVolume.
+    if (sess > 0.005) return MIN(1.0, MAX(0.0, sess));
+    if (sl > 0.005) return MIN(1.0, MAX(0.0, sl));
+    return MIN(1.0, MAX(0.0, sess));
+}
+
 // The system has just set the slider: its value is the volume. Our own pushVolume sets it too, and refreshTo: skips
 // that echo.
 - (void)systemSliderSet {
     UISlider *slider = [self systemSlider];
-    if (slider) [self refreshTo:slider.value];
+    if (!slider) return;
+    CGFloat sess = AVAudioSession.sharedInstance.outputVolume;
+    CGFloat candidate = (slider.value <= 0.001 && sess > 0.005) ? sess : slider.value;
+    [self refreshTo:candidate];
 }
 
 // The session's volume, not the slider's: a volume view made at launch holds 0 in its slider until it has asked the
 // system, which it does with no setValue: the row then stood empty until touched (the session said 0.6, the slider 0).
 - (void)refreshFromSystem {
-    [self refreshTo:AVAudioSession.sharedInstance.outputVolume];
+    [self refreshTo:[self bestSystemVolume]];
 }
 
 - (void)refreshTo:(CGFloat)system {
@@ -163,12 +203,11 @@ static UIImageView *glyph(NSString *symbol) {
     if (fabs(system - _value) > 0.002) [self setValue:system fromUser:NO];
 }
 
-// The KVO the system sends as it settles falls inside the guard above, so the row reads it once the guard has passed,
-// from the slider it moved.
+// The KVO the system sends as it settles falls inside the guard above, so the row reads it once the guard has passed.
 - (void)refreshAfterPush {
     __weak SGRVolumeRow *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf systemSliderSet];
+        [weakSelf refreshFromSystem];
     });
 }
 
@@ -240,8 +279,17 @@ static UIImageView *glyph(NSString *symbol) {
         [self setHeld:NO];
         return;
     }
+    [self setNeedsLayout];
     [self systemSlider];
-    [self refreshFromSystem];
+    _value = [self bestSystemVolume];
+    [self syncFill];
+    __weak SGRVolumeRow *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SGRVolumeRow *sc = weakSelf;
+        if (!sc || !sc.window) return;
+        [sc refreshFromSystem];
+        [sc syncTrack];
+    });
 }
 
 // Prevent the player from stealing volume swipe gesture.

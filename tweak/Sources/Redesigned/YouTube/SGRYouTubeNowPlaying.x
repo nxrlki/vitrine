@@ -41,7 +41,6 @@ static const void *kPlayerGlassKey = &kPlayerGlassKey;
 static const void *kShadowPlateKey = &kShadowPlateKey;
 static const void *kThumbShadowKey = &kThumbShadowKey;
 static const void *kHoldBadgeGlassKey = &kHoldBadgeGlassKey;
-static const void *kChipGlassKey = &kChipGlassKey;
 
 typedef NS_ENUM(NSInteger, SGRYTStageMode) {
     SGRYTStageVideo = 0,
@@ -172,6 +171,7 @@ static void triggerControlPressSpring(UIView *view, BOOL pressed, CGFloat scale)
     double _scrubStartValue;
     CGFloat _scrubStartX;
     CGFloat _trackSpan;
+    BOOL _dragMoved;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -250,10 +250,10 @@ static void triggerControlPressSpring(UIView *view, BOOL pressed, CGFloat scale)
 
 - (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     _held = YES;
+    _dragMoved = NO;
     CGPoint p = [touch locationInView:self];
     CGFloat w = MAX(1.0, self.bounds.size.width);
-    double share = fmax(0.0, fmin(1.0, p.x / w));
-    _value = share * _maximumValue;
+    double share = _maximumValue > 0 ? fmax(0.0, fmin(1.0, _value / _maximumValue)) : 0.0;
     _scrubStartValue = _value;
     _scrubStartX = p.x;
     _trackSpan = w;
@@ -263,19 +263,24 @@ static void triggerControlPressSpring(UIView *view, BOOL pressed, CGFloat scale)
     SGPlayFeedback(SGFeedbackGrab);
     [self placeTrackAnimated:YES];
     if (_onScrubBegan) _onScrubBegan();
-    if (_onScrubChanged) _onScrubChanged(_value);
     return YES;
 }
 
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     CGPoint p = [touch locationInView:self];
-    double deltaShare = (p.x - _scrubStartX) / MAX(1.0, _trackSpan);
-    double newVal = fmax(0.0, fmin(_maximumValue, _scrubStartValue + deltaShare * _maximumValue));
-    _value = newVal;
-    [self updateFill];
-    double share = _maximumValue > 0 ? newVal / _maximumValue : 0;
-    [self checkHapticsForShare:share];
-    if (_onScrubChanged) _onScrubChanged(newVal);
+    CGFloat dx = p.x - _scrubStartX;
+    if (!_dragMoved && fabs(dx) > 4.0) {
+        _dragMoved = YES;
+    }
+    if (_dragMoved) {
+        double deltaShare = dx / MAX(1.0, _trackSpan);
+        double newVal = fmax(0.0, fmin(_maximumValue, _scrubStartValue + deltaShare * _maximumValue));
+        _value = newVal;
+        [self updateFill];
+        double share = _maximumValue > 0 ? newVal / _maximumValue : 0;
+        [self checkHapticsForShare:share];
+        if (_onScrubChanged) _onScrubChanged(newVal);
+    }
     return YES;
 }
 
@@ -288,6 +293,15 @@ static void triggerControlPressSpring(UIView *view, BOOL pressed, CGFloat scale)
 }
 
 - (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    if (!_dragMoved && touch) {
+        CGPoint p = [touch locationInView:self];
+        CGFloat w = MAX(1.0, self.bounds.size.width);
+        double share = fmax(0.0, fmin(1.0, p.x / w));
+        _value = share * _maximumValue;
+        [self updateFill];
+        SGPlayFeedback(SGFeedbackSkip);
+        if (_onScrubChanged) _onScrubChanged(_value);
+    }
     [self finishTracking];
 }
 
@@ -708,28 +722,28 @@ void SGRPresentYouTubeQueueSheet(UIViewController *presenter) {
 
 static __weak SGRYouTubePlayerController *sg_fullPlayer;
 
+@interface UIButton (SGRYouTubeHeaderPress)
+- (void)sgr_headerDown;
+- (void)sgr_headerUp;
+@end
+
 @implementation SGRYouTubePlayerController {
+    UIView *_backdropDim;
     UIView *_sheet;
     SGRArtworkField *_field;
     UIView *_visualiser;
 
     UIButton *_closeBtn;
-    UILabel *_headerContext;
+    SGRMediaModeSegment *_modeSegment;
     UIButton *_moreBtn;
 
     UIView *_videoWrap;
     SGRVideoSurfaceView *_videoSurface;
-    UIView *_videoPillsBar;
-    UIButton *_pillArtwork;
-    UIButton *_pillRadio;
-    UIButton *_pillSpeed;
-    UIButton *_pillQueue;
 
     UIView *_coverStage;
     UIImageView *_coverArtwork;
     UIView *_hold2xBadge;
-    UILabel *_hold2xLabel;
-    UIButton *_switchToVideoChip;
+    UILongPressGestureRecognizer *_coverHold2x;
 
     UIView *_lyricsThumb;
     UIImageView *_lyricsThumbImage;
@@ -784,6 +798,7 @@ static __weak SGRYouTubePlayerController *sg_fullPlayer;
 
     CADisplayLink *_displayLink;
     id _transportObs;
+    id _playlistObs;
     id _lyricsObs;
     id _fluidObs;
     id _routeObs;
@@ -809,45 +824,6 @@ static __weak SGRYouTubePlayerController *sg_fullPlayer;
     return [v convertRect:v.bounds toView:target];
 }
 
-static UIButton *makeGlassPillButton(NSString *symbol, NSString *title) {
-    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-    cfg.baseForegroundColor = UIColor.whiteColor;
-    cfg.image = [UIImage systemImageNamed:symbol];
-    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11.5 weight:UIImageSymbolWeightSemibold];
-    cfg.imagePadding = 5.0;
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(6, 12, 6, 12);
-    cfg.attributedTitle = [[NSAttributedString alloc] initWithString:title ?: @"" attributes:@{
-        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold],
-        NSForegroundColorAttributeName: UIColor.whiteColor,
-    }];
-    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
-    [btn sizeToFit];
-    btn.bounds = CGRectMake(0, 0, ceil(btn.bounds.size.width) + 4, 30.0);
-    SGRGlassCapsuleInside(btn, kChipGlassKey, btn.bounds.size, NO);
-    return btn;
-}
-
-static void updateGlassPillButton(UIButton *btn, NSString *symbol, NSString *title, UIColor *tint) {
-    UIButtonConfiguration *cfg = [btn.configuration copy] ?: [UIButtonConfiguration plainButtonConfiguration];
-    UIColor *col = tint ?: UIColor.whiteColor;
-    cfg.baseForegroundColor = col;
-    cfg.image = [UIImage systemImageNamed:symbol];
-    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11.5 weight:UIImageSymbolWeightSemibold];
-    cfg.attributedTitle = [[NSAttributedString alloc] initWithString:title ?: @"" attributes:@{
-        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold],
-        NSForegroundColorAttributeName: col,
-    }];
-    btn.configuration = cfg;
-    [btn sizeToFit];
-    btn.bounds = CGRectMake(0, 0, ceil(btn.bounds.size.width) + 4, 30.0);
-    SGRGlassCapsuleInside(btn, kChipGlassKey, btn.bounds.size, NO);
-}
-
-@interface UIButton (SGRYouTubeHeaderPress)
-- (void)sgr_headerDown;
-- (void)sgr_headerUp;
-@end
-
 static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.baseForegroundColor = UIColor.whiteColor;
@@ -870,6 +846,12 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     _hideShuffle = SGFlag(SGRKeyPlayerHideShuffle, NO);
     _hideRepeat = SGFlag(SGRKeyPlayerHideRepeat, NO);
 
+    _backdropDim = [UIView new];
+    _backdropDim.backgroundColor = UIColor.blackColor;
+    _backdropDim.alpha = 0.55;
+    _backdropDim.userInteractionEnabled = NO;
+    [self.view addSubview:_backdropDim];
+
     _sheet = [UIView new];
     _sheet.backgroundColor = SGRNeutralField();
     _sheet.layer.cornerCurve = kCACornerCurveContinuous;
@@ -882,29 +864,29 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     [_sheet addSubview:_field];
     [self applyBackgroundKindAnimated:NO];
 
-    // Header row matching PlayerHeader.x
+    // Header row matching PlayerHeader.x + Apple Music Song | Video Liquid Glass capsule switcher
     _closeBtn = makeHeaderCircleButton(@"chevron.down", @"Minimize Player");
     [_closeBtn addTarget:self action:@selector(dismissSelf) forControlEvents:UIControlEventTouchUpInside];
     [_sheet addSubview:_closeBtn];
 
-    _headerContext = [UILabel new];
-    _headerContext.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    _headerContext.textColor = [UIColor colorWithWhite:1.0 alpha:0.85];
-    _headerContext.textAlignment = NSTextAlignmentCenter;
-    _headerContext.text = @"YouTube";
-    [_sheet addSubview:_headerContext];
+    __weak SGRYouTubePlayerController *weakSelf = self;
+    _modeSegment = [SGRMediaModeSegment new];
+    _modeSegment.selectedIndex = 1;
+    _modeSegment.onSelect = ^(NSInteger idx) {
+        [weakSelf setStageMode:(idx == 1 ? SGRYTStageVideo : SGRYTStageCover) animated:YES];
+    };
+    [_sheet addSubview:_modeSegment];
 
     _moreBtn = makeHeaderCircleButton(@"ellipsis", @"More Options");
     _moreBtn.showsMenuAsPrimaryAction = YES;
     [_sheet addSubview:_moreBtn];
 
-    // Video Stage (with floating pill strip cleanly underneath)
+    // Video Stage (floating video over field; transport/status controls live inside surface HUD & auto-hide)
     _videoWrap = [UIView new];
     [_sheet addSubview:_videoWrap];
 
     _videoSurface = [[SGRVideoSurfaceView alloc] initWithFrame:CGRectZero];
     _videoSurface.standaloneMode = YES;
-    __weak SGRYouTubePlayerController *weakSelf = self;
     _videoSurface.onClose = ^{
         [weakSelf setStageMode:SGRYTStageCover animated:YES];
     };
@@ -912,25 +894,6 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
         SGRPresentYouTubeQueueSheet(weakSelf);
     };
     [_videoWrap addSubview:_videoSurface];
-
-    _videoPillsBar = [UIView new];
-    [_videoWrap addSubview:_videoPillsBar];
-
-    _pillArtwork = makeGlassPillButton(@"photo", @"Artwork");
-    [_pillArtwork addTarget:self action:@selector(switchToCoverMode) forControlEvents:UIControlEventTouchUpInside];
-    [_videoPillsBar addSubview:_pillArtwork];
-
-    _pillRadio = makeGlassPillButton(@"infinity", @"Radio");
-    [_pillRadio addTarget:self action:@selector(radioTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_videoPillsBar addSubview:_pillRadio];
-
-    _pillSpeed = makeGlassPillButton(@"speedometer", @"1×");
-    _pillSpeed.showsMenuAsPrimaryAction = YES;
-    [_videoPillsBar addSubview:_pillSpeed];
-
-    _pillQueue = makeGlassPillButton(@"list.bullet", @"Queue");
-    [_pillQueue addTarget:self action:@selector(queueTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_videoPillsBar addSubview:_pillQueue];
 
     // Cover Stage (matching PlayerArtwork.x: 392x392 r=12 + SGRShadowPlate + 0.84 paused shrink + 2x hold + Gestures + swipes)
     _coverStage = [UIView new];
@@ -951,25 +914,33 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 
     _hold2xBadge = [UIView new];
     _hold2xBadge.alpha = 0;
+    _hold2xBadge.transform = CGAffineTransformMakeScale(0.88, 0.88);
     _hold2xBadge.userInteractionEnabled = NO;
-    _hold2xBadge.bounds = CGRectMake(0, 0, 74, 30);
+    _hold2xBadge.bounds = CGRectMake(0, 0, 92, 34);
     SGRGlassCapsuleInside(_hold2xBadge, kHoldBadgeGlassKey, _hold2xBadge.bounds.size, NO);
-    _hold2xLabel = [UILabel new];
-    _hold2xLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
-    _hold2xLabel.textColor = UIColor.whiteColor;
-    _hold2xLabel.textAlignment = NSTextAlignmentCenter;
-    _hold2xLabel.text = @"2× ⏩";
-    _hold2xLabel.frame = _hold2xBadge.bounds;
-    [_hold2xBadge addSubview:_hold2xLabel];
+    UILabel *hold2xLabel = [UILabel new];
+    hold2xLabel.textAlignment = NSTextAlignmentCenter;
+    hold2xLabel.frame = _hold2xBadge.bounds;
+    {
+        NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:@"2×  " attributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.95],
+        }];
+        UIImage *ffImg = [UIImage systemImageNamed:@"forward.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
+        if (ffImg) {
+            NSTextAttachment *att = [NSTextAttachment new];
+            att.image = [ffImg imageWithTintColor:[UIColor colorWithWhite:1.0 alpha:0.95] renderingMode:UIImageRenderingModeAlwaysOriginal];
+            [attr appendAttributedString:[NSAttributedString attributedStringWithAttachment:att]];
+        }
+        hold2xLabel.attributedText = attr;
+    }
+    [_hold2xBadge addSubview:hold2xLabel];
     [_coverStage addSubview:_hold2xBadge];
 
-    _switchToVideoChip = makeGlassPillButton(@"play.rectangle.fill", @"Switch to video");
-    [_switchToVideoChip addTarget:self action:@selector(switchToVideoMode) forControlEvents:UIControlEventTouchUpInside];
-    [_coverStage addSubview:_switchToVideoChip];
-
-    UILongPressGestureRecognizer *hold2x = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleCoverHold:)];
-    hold2x.minimumPressDuration = 0.35;
-    [_coverArtwork addGestureRecognizer:hold2x];
+    _coverHold2x = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleCoverHold:)];
+    _coverHold2x.minimumPressDuration = 0.25;
+    _coverHold2x.delegate = self;
+    [_coverArtwork addGestureRecognizer:_coverHold2x];
 
     UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleCoverDoubleTap:)];
     doubleTap.numberOfTapsRequired = 2;
@@ -1041,15 +1012,23 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     [_artistButton addSubview:_artistLabel];
     [_infoRow addSubview:_artistButton];
 
-    _infoActionBtn = [SGRYTGlyphButton buttonWithSymbol:@"text.badge.plus" pointSize:19 weight:UIImageSymbolWeightSemibold label:@"Add Current to Queue"];
-    _infoActionBtn.glyph.tintColor = SGRPrimary();
+    _infoActionBtn = [SGRYTGlyphButton buttonWithSymbol:@"plus.circle" pointSize:24 weight:UIImageSymbolWeightSemibold label:@"Save to Liked Songs"];
+    _infoActionBtn.glyph.tintColor = [UIColor colorWithWhite:1.0 alpha:0.7];
     _infoActionBtn.onTap = ^{
         SGYouTubeCandidate *cur = [SGYouTubeTransport shared].currentTrack;
-        if (cur) {
+        if (!cur.videoID.length) return;
+        SGYouTubePlaylistStore *store = [SGYouTubePlaylistStore shared];
+        if ([store isVideoSavedAnywhere:cur.videoID]) {
+            SGRPresentYouTubePlaylistPicker(cur, weakSelf);
+        } else {
             SGPlayFeedback(SGFeedbackAdd);
-            [[SGYouTubeTransport shared] addCandidateToQueue:cur];
+            [store addCandidate:cur toPlaylist:SGYouTubeLikedSongsURI playlistName:@"Liked Songs" atTop:YES completion:nil];
+            [weakSelf updateSaveButtonAnimated:YES];
         }
     };
+    UILongPressGestureRecognizer *saveHold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(openPlaylistPickerFromSave)];
+    saveHold.minimumPressDuration = 0.35;
+    [_infoActionBtn addGestureRecognizer:saveHold];
     [_infoRow addSubview:_infoActionBtn];
 
     // Bottom Controls Block (Scrubber + Transport + Volume + Footer)
@@ -1169,6 +1148,9 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     _transportObs = [NSNotificationCenter.defaultCenter addObserverForName:SGYouTubeTransportStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf syncUI]; });
     }];
+    _playlistObs = [NSNotificationCenter.defaultCenter addObserverForName:SGYouTubePlaylistsDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf updateSaveButtonAnimated:NO]; });
+    }];
     _lyricsObs = [NSNotificationCenter.defaultCenter addObserverForName:SGKaraokeLinesKeptNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{
             SGRYouTubePlayerController *sc = weakSelf;
@@ -1217,6 +1199,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     [_lyricsRestTimer invalidate];
     [_displayLink invalidate];
     if (_transportObs) [NSNotificationCenter.defaultCenter removeObserver:_transportObs];
+    if (_playlistObs) [NSNotificationCenter.defaultCenter removeObserver:_playlistObs];
     if (_lyricsObs) [NSNotificationCenter.defaultCenter removeObserver:_lyricsObs];
     if (_fluidObs) [NSNotificationCenter.defaultCenter removeObserver:_fluidObs];
     if (_routeObs) [NSNotificationCenter.defaultCenter removeObserver:_routeObs];
@@ -1248,6 +1231,32 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     return (SGRPlayerFollowsCover() && _coverAccent) ? _coverAccent : SGRAccent();
 }
 
+- (void)openPlaylistPickerFromSave:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    SGYouTubeCandidate *cur = [SGYouTubeTransport shared].currentTrack;
+    if (!cur.videoID.length) return;
+    SGPlayFeedback(SGFeedbackGrab);
+    SGRPresentYouTubePlaylistPicker(cur, self);
+}
+
+- (void)updateSaveButtonAnimated:(BOOL)animated {
+    SGYouTubeCandidate *cur = [SGYouTubeTransport shared].currentTrack;
+    BOOL saved = cur.videoID.length && [[SGYouTubePlaylistStore shared] isVideoSavedAnywhere:cur.videoID];
+    BOOL plainCheck = SGRPlainCheckOn();
+    NSString *sym = saved ? (plainCheck ? @"checkmark" : @"checkmark.circle.fill") : @"plus.circle";
+    CGFloat pt = (saved && plainCheck) ? 19.0 : 24.0;
+    _infoActionBtn.glyph.preferredSymbolConfiguration = [UIImageSymbolConfiguration configurationWithPointSize:pt weight:UIImageSymbolWeightSemibold];
+    [_infoActionBtn setSymbol:sym animated:animated];
+    _infoActionBtn.glyph.tintColor = saved ? [self activeAccentColor] : [UIColor colorWithWhite:1.0 alpha:0.7];
+    _infoActionBtn.accessibilityLabel = saved ? @"Edit Playlists" : @"Save to Liked Songs";
+    if (animated && self.view.window) {
+        _infoActionBtn.transform = CGAffineTransformMakeScale(0.82, 0.82);
+        SGRAnimate(SGRMotionPress, ^{
+            self->_infoActionBtn.transform = CGAffineTransformIdentity;
+        }, nil);
+    }
+}
+
 - (void)updateAccentColors {
     UIColor *accent = [self activeAccentColor];
     SGYouTubeTransport *xt = [SGYouTubeTransport shared];
@@ -1265,8 +1274,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     _footerLyricsBtn.glyph.tintColor = lyricsOpen ? SGRPrimary() : SGRSecondary();
     _footerRouteGlyph.tintColor = isExternalAudioRouteActive() ? accent : SGRSecondary();
 
-    BOOL autoplay = SGFlag(SGKeyYouTubeAutoplay, YES);
-    updateGlassPillButton(_pillRadio, @"infinity", @"Radio", autoplay ? accent : UIColor.whiteColor);
+    [self updateSaveButtonAnimated:NO];
 }
 
 - (void)extractCoverAccent:(UIImage *)image forVideoID:(NSString *)vid {
@@ -1291,14 +1299,6 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 }
 
 #pragma mark - Stage Transitions (Video <-> Cover <-> Real SGRKaraokeView Lyrics)
-
-- (void)switchToCoverMode {
-    [self setStageMode:SGRYTStageCover animated:YES];
-}
-
-- (void)switchToVideoMode {
-    [self setStageMode:SGRYTStageVideo animated:YES];
-}
 
 - (void)thumbCloseLyrics {
     if (_stageMode == SGRYTStageLyrics && !_lyricsAlone) {
@@ -1353,7 +1353,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 
     void (^apply)(void) = ^{
         self->_closeBtn.alpha = topAlpha;
-        self->_headerContext.alpha = topAlpha;
+        self->_modeSegment.alpha = topAlpha;
         self->_moreBtn.alpha = topAlpha;
         self->_lyricsThumb.alpha = topAlpha;
         self->_infoRow.alpha = topAlpha;
@@ -1366,6 +1366,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 }
 
 - (void)setStageMode:(SGRYTStageMode)mode animated:(BOOL)animated {
+    SGRYTStageMode prevMode = _stageMode;
     if (mode != SGRYTStageLyrics) _lastMediaStage = mode;
     _stageMode = mode;
     [SGYouTubeTransport shared].videoSurfaceVisible = (mode == SGRYTStageVideo);
@@ -1374,6 +1375,8 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     BOOL showVideo = (mode == SGRYTStageVideo);
     BOOL showCover = (mode == SGRYTStageCover);
     BOOL showLyrics = (mode == SGRYTStageLyrics);
+    [_modeSegment setSelectedIndex:((showVideo || (showLyrics && _lastMediaStage == SGRYTStageVideo)) ? 1 : 0) animated:animated];
+
     if (!showLyrics) {
         _lyricsAlone = NO;
         _lyricsWakeTap.enabled = NO;
@@ -1391,6 +1394,16 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     if (showLyrics) {
         _lyricsThumb.hidden = NO;
         _lyricsStage.hidden = NO;
+        if (animated && self.view.window && prevMode != SGRYTStageLyrics) {
+            UIView *src = (prevMode == SGRYTStageCover) ? (UIView *)_coverArtwork : (UIView *)_videoSurface;
+            if (src && !CGRectIsEmpty(src.bounds)) {
+                _lyricsThumb.frame = [src convertRect:src.bounds toView:_sheet];
+                _lyricsThumbImage.frame = _lyricsThumb.bounds;
+                SGRShadowPlate *tp = SGRShadowPlateIn(_lyricsThumb, kThumbShadowKey);
+                tp.bounds = _lyricsThumb.bounds;
+                tp.center = CGPointMake(CGRectGetMidX(_lyricsThumb.bounds), CGRectGetMidY(_lyricsThumb.bounds));
+            }
+        }
     }
 
     void (^apply)(void) = ^{
@@ -1399,12 +1412,22 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
         self->_lyricsThumb.alpha = showLyrics ? 1.0 : 0.0;
         self->_lyricsStage.alpha = showLyrics ? 1.0 : 0.0;
         self->_closeBtn.alpha = 1.0;
-        self->_headerContext.alpha = 1.0;
+        self->_modeSegment.alpha = 1.0;
         self->_moreBtn.alpha = 1.0;
         self->_infoRow.alpha = 1.0;
         self->_controlsBlock.alpha = 1.0;
         self->_footerRow.alpha = 1.0;
         [self layoutStageAndInfo];
+        if (!showLyrics && animated && prevMode == SGRYTStageLyrics) {
+            UIView *dst = showCover ? (UIView *)self->_coverArtwork : (UIView *)self->_videoSurface;
+            if (dst && !CGRectIsEmpty(dst.bounds)) {
+                self->_lyricsThumb.frame = [dst convertRect:dst.bounds toView:self->_sheet];
+                self->_lyricsThumbImage.frame = self->_lyricsThumb.bounds;
+                SGRShadowPlate *tp = SGRShadowPlateIn(self->_lyricsThumb, kThumbShadowKey);
+                tp.bounds = self->_lyricsThumb.bounds;
+                tp.center = CGPointMake(CGRectGetMidX(self->_lyricsThumb.bounds), CGRectGetMidY(self->_lyricsThumb.bounds));
+            }
+        }
     };
     void (^done)(BOOL) = ^(BOOL finished) {
         self->_videoWrap.hidden = (self->_stageMode != SGRYTStageVideo);
@@ -1495,7 +1518,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     SGYouTubeTransport *xt = [SGYouTubeTransport shared];
     NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
 
-    // Quick row: Share / Artist / Search
+    // Quick row: Share / Add to Playlist / Add to Queue (exact PlayerMenu.m parity)
     __weak SGRYouTubePlayerController *weakSelf = self;
     NSString *parsedTitle = nil, *parsedArtist = nil;
     SGYouTubeParseTitleAndArtist(xt.currentTrack.title ?: @"YouTube", xt.currentTrack.channelName ?: @"YouTube", &parsedTitle, &parsedArtist);
@@ -1508,6 +1531,25 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
         SGPresentDark(av);
         [weakSelf presentViewController:av animated:YES completion:nil];
     }];
+    UIAction *playlistAct = [UIAction actionWithTitle:@"Add to Playlist"
+                                                image:[UIImage systemImageNamed:@"text.badge.plus"]
+                                           identifier:nil
+                                              handler:^(UIAction *action) {
+        SGYouTubeCandidate *cur = xt.currentTrack;
+        if (cur) SGRPresentYouTubePlaylistPicker(cur, weakSelf);
+    }];
+    UIAction *queueAct = [UIAction actionWithTitle:@"Add to Queue"
+                                             image:[UIImage systemImageNamed:@"text.line.first.and.arrowtriangle.forward"]
+                                        identifier:nil
+                                           handler:^(UIAction *action) {
+        SGYouTubeCandidate *cur = xt.currentTrack;
+        if (cur) {
+            SGPlayFeedback(SGFeedbackAdd);
+            [xt addCandidateToQueue:cur];
+        }
+    }];
+    [children addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[shareAct, playlistAct, queueAct]]];
+
     UIAction *artistAct = [UIAction actionWithTitle:[NSString stringWithFormat:@"More by %@", parsedArtist ?: @"Channel"]
                                               image:[UIImage systemImageNamed:@"music.mic"]
                                          identifier:nil
@@ -1520,7 +1562,8 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
                                             handler:^(UIAction *action) {
         SGRPresentYouTubeSearch(weakSelf);
     }];
-    [children addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[shareAct, artistAct, searchAct]]];
+    [children addObject:artistAct];
+    [children addObject:searchAct];
 
     // Vitrine Speed, Pitch & Reverb popover
     NSMutableArray<NSString *> *spParts = [NSMutableArray array];
@@ -1606,21 +1649,6 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     return [UIMenu menuWithTitle:parsedTitle ?: @"YouTube" children:children];
 }
 
-- (UIMenu *)buildSpeedQuickMenu {
-    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
-    NSMutableArray<UIAction *> *items = [NSMutableArray array];
-    for (NSNumber *sp in @[@0.75, @1.0, @1.25, @1.5, @2.0]) {
-        double r = sp.doubleValue;
-        UIAction *a = [UIAction actionWithTitle:ytSpeedLabelText(r) image:nil identifier:nil handler:^(UIAction *action) {
-            SGSetPlayerSpeed(r);
-            xt.playbackRate = (float)r;
-        }];
-        if (fabs(xt.playbackRate - r) < 0.03) a.state = UIMenuElementStateOn;
-        [items addObject:a];
-    }
-    return [UIMenu menuWithTitle:@"Playback Speed" children:items];
-}
-
 #pragma mark - Actions & Sync
 
 - (void)syncUI {
@@ -1634,7 +1662,6 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     SGYouTubeParseTitleAndArtist(c.title ?: @"YouTube", c.channelName ?: @"YouTube", &cleanTitle, &cleanArtist);
     _titleLabel.text = cleanTitle;
     _artistLabel.text = cleanArtist;
-    _headerContext.text = xt.radioQueue.count ? @"Playing from YouTube Radio" : @"YouTube";
 
     if (xt.artworkImage) {
         _coverArtwork.image = xt.artworkImage;
@@ -1658,9 +1685,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 
     [_videoSurface refreshState];
     _moreBtn.menu = [self buildMoreMenu];
-    _pillSpeed.menu = [self buildSpeedQuickMenu];
-    updateGlassPillButton(_pillSpeed, @"speedometer", ytSpeedLabelText(xt.playbackRate), UIColor.whiteColor);
-    [_videoPillsBar setNeedsLayout];
+    [self updateSaveButtonAnimated:NO];
 
     BOOL paused = [xt isPaused];
     _field.motionHeld = paused || (SGRPlayerBackground() == SGRPlayerBackgroundVisualiser) || (_stageMode == SGRYTStageVideo);
@@ -1736,14 +1761,6 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     [[SGYouTubeTransport shared] cycleRepeatMode];
 }
 
-- (void)radioTapped {
-    SGPlayFeedback(SGFeedbackToggle);
-    BOOL next = !SGFlag(SGKeyYouTubeAutoplay, YES);
-    [NSUserDefaults.standardUserDefaults setBool:next forKey:SGKeyYouTubeAutoplay];
-    SGPrefsChanged();
-    [self syncUI];
-}
-
 - (void)lyricsTapped {
     SGPlayFeedback(SGFeedbackToggle);
     [self setStageMode:(_stageMode == SGRYTStageLyrics ? _lastMediaStage : SGRYTStageLyrics) animated:YES];
@@ -1763,6 +1780,12 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
 #pragma mark - Gestures & Interactive Dismiss
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    if (gestureRecognizer == _coverHold2x) {
+        if (_stageMode != SGRYTStageCover) return NO;
+        CGPoint pt = [touch locationInView:_coverArtwork];
+        CGFloat w = _coverArtwork.bounds.size.width;
+        return w > 0 && (pt.x <= w / 3.0 || pt.x >= w * 2.0 / 3.0);
+    }
     if (gestureRecognizer == _dismissPan) {
         if ([touch.view isKindOfClass:UIControl.class]) return NO;
         if (_scrubber.isScrubbing) return NO;
@@ -1792,20 +1815,28 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     CGPoint tr = [pan translationInView:self.view];
     CGPoint vel = [pan velocityInView:self.view];
     CGFloat fullRadius = deviceScreenRadius();
+    CGFloat maxH = MAX(1.0, self.view.bounds.size.height);
     if (pan.state == UIGestureRecognizerStateChanged) {
-        CGFloat dy = tr.y < 0 ? tr.y * 0.12 : tr.y;
+        CGFloat dy = tr.y < 0 ? -((-tr.y * 0.35) / (1.0 + (-tr.y / 200.0))) : tr.y;
         CGFloat prog = MAX(0.0, MIN(1.0, dy / 340.0));
         CGFloat s = 1.0 - prog * 0.06;
         _sheet.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(s, s), CGAffineTransformMakeTranslation(0, dy));
         _sheet.layer.cornerRadius = dy > 4 ? fullRadius * MAX(0.35, prog) : 0;
+        _backdropDim.alpha = 0.55 * (1.0 - MAX(0.0, MIN(1.0, dy / (maxH * 0.6))));
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
-        if (pan.state == UIGestureRecognizerStateEnded && (tr.y > 130.0 || vel.y > 850.0)) {
+        CGFloat projectedY = (tr.y < 0 ? 0.0 : tr.y) + (vel.y / 1000.0) * 0.998 / 0.002;
+        if (pan.state == UIGestureRecognizerStateEnded && (projectedY > maxH * 0.28 || vel.y > 700.0)) {
             [self dismissSelf];
         } else {
-            SGRAnimate(SGRMotionLayout, ^{
+            CGFloat dy = tr.y < 0 ? -((-tr.y * 0.35) / (1.0 + (-tr.y / 200.0))) : tr.y;
+            CGFloat normV = fabs(dy) > 1.0 ? MAX(-8.0, MIN(8.0, -vel.y / dy)) : 0.0;
+            [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:normV
+                                options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{
                 self->_sheet.transform = CGAffineTransformIdentity;
                 self->_sheet.layer.cornerRadius = 0;
-            }, nil);
+                self->_backdropDim.alpha = 0.55;
+            } completion:nil];
         }
     }
 }
@@ -1846,10 +1877,12 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
         CGRect barArt = SGRYouTubeBarArtworkFrameIn(container);
         UIImage *art = [self currentArtworkImage];
         if (CGRectIsNull(card) || CGRectIsEmpty(card) || SGRReduceMotion()) {
+            _backdropDim.alpha = 0;
             _sheet.frame = container.bounds;
             _sheet.layer.cornerRadius = 0;
             _sheet.alpha = 0;
             [UIView animateWithDuration:0.24 animations:^{
+                self->_backdropDim.alpha = 0.55;
                 self->_sheet.alpha = 1;
             } completion:^(BOOL f) {
                 self->_presenting = NO;
@@ -1863,6 +1896,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
         CGFloat sy = endFrame.size.height > 0 ? card.size.height / endFrame.size.height : 1.0;
         CGFloat s = MIN(sx, sy);
 
+        _backdropDim.alpha = 0.0;
         _sheet.frame = endFrame;
         _sheet.layer.cornerRadius = cardR / MAX(0.1, s);
         _sheet.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(s, s),
@@ -1886,6 +1920,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
         [UIView animateWithDuration:0.44 delay:0 usingSpringWithDamping:0.90 initialSpringVelocity:0.4
                             options:UIViewAnimationOptionAllowUserInteraction
                          animations:^{
+            self->_backdropDim.alpha = 0.55;
             self->_sheet.transform = CGAffineTransformIdentity;
             self->_sheet.layer.cornerRadius = fullR;
             self->_sheet.alpha = 1.0;
@@ -1909,6 +1944,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
         UIImage *art = [self currentArtworkImage];
         if (CGRectIsNull(card) || CGRectIsEmpty(card) || SGRReduceMotion()) {
             [UIView animateWithDuration:0.24 animations:^{
+                self->_backdropDim.alpha = 0.0;
                 self->_sheet.transform = CGAffineTransformMakeTranslation(0, startFrame.size.height);
                 self->_sheet.alpha = 0.0;
             } completion:^(BOOL f) {
@@ -1936,6 +1972,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
         [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.94 initialSpringVelocity:0.2
                             options:UIViewAnimationOptionAllowUserInteraction
                          animations:^{
+            self->_backdropDim.alpha = 0.0;
             self->_sheet.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(s, s),
                                                              CGAffineTransformMakeTranslation(CGRectGetMidX(card) - CGRectGetMidX(startFrame),
                                                                                               CGRectGetMidY(card) - CGRectGetMidY(startFrame)));
@@ -2014,41 +2051,24 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     CGFloat stageH = MAX(160.0, infoY - stageTop - 12.0);
     // Cover stage (392x392 on 440pt phone, centered vertically in stage)
     _coverStage.frame = CGRectMake(0, stageTop, w, stageH);
-    CGFloat coverSide = MIN(w - 2 * kStageMargin, stageH - 52.0);
+    CGFloat coverSide = MIN(w - 2 * kStageMargin, stageH);
     _coverArtwork.bounds = CGRectMake(0, 0, coverSide, coverSide);
-    _coverArtwork.center = CGPointMake(w * 0.5, round((stageH - 42.0) * 0.5));
+    _coverArtwork.center = CGPointMake(w * 0.5, round(stageH * 0.5));
     SGRShadowPlate *plate = SGRShadowPlateIn(_coverStage, kShadowPlateKey);
     plate.bounds = _coverArtwork.bounds;
     plate.center = _coverArtwork.center;
 
-    _hold2xBadge.center = CGPointMake(w * 0.5, CGRectGetMinY(_coverArtwork.frame) + 26.0);
+    _hold2xBadge.center = CGPointMake(w * 0.5, CGRectGetMinY(_coverArtwork.frame) + 28.0);
     SGRGlassCapsuleInside(_hold2xBadge, kHoldBadgeGlassKey, _hold2xBadge.bounds.size, NO);
 
-    CGFloat chipY = MIN(stageH - 20.0, CGRectGetMaxY(_coverArtwork.frame) + 24.0);
-    _switchToVideoChip.center = CGPointMake(w * 0.5, chipY);
-    SGRGlassCapsuleInside(_switchToVideoChip, kChipGlassKey, _switchToVideoChip.bounds.size, NO);
-
-    // Video stage (392pt wide 16:9 r=18 + crisp glass pill bar right under it)
+    // Video stage (16:9 r=18 centered vertically over the field, clean without persistent pills)
     _videoWrap.frame = CGRectMake(0, stageTop, w, stageH);
     CGFloat vw = w - 2 * kStageMargin;
     double aspect = [SGYouTubeTransport shared].videoAspectRatio;
     if (aspect < 0.8 || aspect > 2.4) aspect = 16.0 / 9.0;
-    CGFloat vh = MIN(stageH - 48.0, round(vw / aspect));
+    CGFloat vh = MIN(stageH, round(vw / aspect));
     _videoSurface.bounds = CGRectMake(0, 0, vw, vh);
-    _videoSurface.center = CGPointMake(w * 0.5, round((stageH - 44.0) * 0.5));
-
-    CGFloat pillBarY = CGRectGetMaxY(_videoSurface.frame) + 12.0;
-    _videoPillsBar.frame = CGRectMake(kStageMargin, pillBarY, vw, 32.0);
-    NSArray<UIButton *> *pills = @[_pillArtwork, _pillRadio, _pillSpeed, _pillQueue];
-    CGFloat totalPillsW = 0;
-    for (UIButton *p in pills) totalPillsW += p.bounds.size.width;
-    CGFloat gap = 8.0;
-    CGFloat rowW = totalPillsW + gap * (pills.count - 1);
-    CGFloat px = MAX(0, floor((vw - rowW) * 0.5));
-    for (UIButton *p in pills) {
-        p.frame = CGRectMake(px, 1.0, p.bounds.size.width, 30.0);
-        px += p.bounds.size.width + gap;
-    }
+    _videoSurface.center = CGPointMake(w * 0.5, round(stageH * 0.5));
 
     [self layoutLyricsViewsForCurrentState];
 }
@@ -2057,6 +2077,7 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
     if (CGRectIsEmpty(b)) return;
+    _backdropDim.frame = b;
     _sheet.frame = b;
     _field.frame = b;
     if (_visualiser) _visualiser.frame = b;
@@ -2065,10 +2086,10 @@ static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
     CGFloat w = b.size.width;
     CGFloat topY = MAX(safe.top, 44.0) + 4.0;
 
-    // Header (exact PlayerHeader.x positions)
+    // Header (exact PlayerHeader.x positions + centered Song | Video Liquid Glass segment)
     _closeBtn.center = CGPointMake(20.0 + SGRGlassCircleSize * 0.5, topY + SGRGlassCircleSize * 0.5);
     _moreBtn.center = CGPointMake(w - 20.0 - SGRGlassCircleSize * 0.5, topY + SGRGlassCircleSize * 0.5);
-    _headerContext.frame = CGRectMake(76.0, topY + 13.0, MAX(40.0, w - 152.0), 18.0);
+    _modeSegment.center = CGPointMake(w * 0.5, topY + SGRGlassCircleSize * 0.5);
     SGRGlassInside(_closeBtn, kPlayerGlassKey, SGRGlassCircleSize);
     SGRGlassInside(_moreBtn, kPlayerGlassKey, SGRGlassCircleSize);
 

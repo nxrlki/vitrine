@@ -34,7 +34,33 @@ float SGYouTubeSleepGain(void) {
 typedef struct {
     double loudnessDB;
     double sampleRate;
+    UInt32 formatFlags;
+    UInt32 bytesPerSample;
+    UInt32 channels;
+    BOOL prepared;
 } SGYTAudioTapContext;
+
+static inline float ytReadSample(const void *data, UInt32 index, UInt32 bytes, BOOL isFloat, UInt32 fraction) {
+    if (bytes == 4) {
+        if (isFloat) return ((const float *)data)[index];
+        int32_t value = ((const int32_t *)data)[index];
+        return fraction ? (float)((double)value / (double)(1u << fraction)) : (float)(value / 2147483648.0);
+    }
+    return ((const int16_t *)data)[index] / 32768.0f;
+}
+
+static inline void ytWriteSample(void *data, UInt32 index, float value, UInt32 bytes, BOOL isFloat, UInt32 fraction) {
+    if (bytes == 4 && isFloat) {
+        ((float *)data)[index] = value;
+        return;
+    }
+    if (bytes == 4) {
+        double scale = fraction ? (double)(1u << fraction) : 2147483648.0;
+        ((int32_t *)data)[index] = (int32_t)llrint(fmax(-2147483648.0, fmin(value * scale, 2147483647.0)));
+    } else {
+        ((int16_t *)data)[index] = (int16_t)lrintf(fmaxf(-32768, fminf(value * 32768, 32767)));
+    }
+}
 
 static void ytTapInit(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
     *tapStorageOut = clientInfo;
@@ -49,9 +75,16 @@ static void ytTapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames, con
     SGYTAudioTapContext *ctx = MTAudioProcessingTapGetStorage(tap);
     if (!ctx || !processingFormat) return;
     ctx->sampleRate = processingFormat->mSampleRate > 0 ? processingFormat->mSampleRate : 44100.0;
+    ctx->formatFlags = processingFormat->mFormatFlags;
+    ctx->bytesPerSample = processingFormat->mBitsPerChannel >= 8 ? processingFormat->mBitsPerChannel / 8 : 4;
+    ctx->channels = processingFormat->mChannelsPerFrame >= 1 ? processingFormat->mChannelsPerFrame : 2;
+    ctx->prepared = YES;
     SGDSPPrepareExternal(ctx->sampleRate);
     SGDSPSetExternalActive(YES);
-    SGYouTubeLog(@"audio tap prepared at %.0f Hz (loudnessDb=%.1f)", ctx->sampleRate,
+    SGYouTubeLog(@"audio tap prepared at %.0f Hz ch=%u bits=%u float=%d split=%d (loudnessDb=%.1f)",
+                 ctx->sampleRate, (unsigned)ctx->channels, (unsigned)(ctx->bytesPerSample * 8),
+                 (ctx->formatFlags & kAudioFormatFlagIsFloat) != 0,
+                 (ctx->formatFlags & kAudioFormatFlagIsNonInterleaved) != 0,
                  isnan(ctx->loudnessDB) ? -4.5 : ctx->loudnessDB);
 }
 
@@ -77,37 +110,46 @@ static void ytTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrames, 
     float preGain = normGain * sleepNow;
     double rate = ctx && ctx->sampleRate > 0 ? ctx->sampleRate : 44100.0;
 
-    if (bufferListInOut->mNumberBuffers >= 2 && bufferListInOut->mBuffers[0].mData && bufferListInOut->mBuffers[1].mData) {
+    UInt32 formatFlags = ctx ? ctx->formatFlags : (kAudioFormatFlagIsFloat | kAudioFormatFlagIsNonInterleaved);
+    UInt32 bytes = ctx && (ctx->bytesPerSample == 2 || ctx->bytesPerSample == 4) ? ctx->bytesPerSample : 4;
+    BOOL isFloat = (formatFlags & kAudioFormatFlagIsFloat) != 0;
+    BOOL split = (formatFlags & kAudioFormatFlagIsNonInterleaved) != 0 || bufferListInOut->mNumberBuffers >= 2;
+    UInt32 fraction = (formatFlags & kLinearPCMFormatFlagsSampleFractionMask) >> kLinearPCMFormatFlagsSampleFractionShift;
+    UInt32 ch = split ? bufferListInOut->mNumberBuffers : (bufferListInOut->mNumberBuffers > 0 ? MAX(1u, bufferListInOut->mBuffers[0].mNumberChannels) : 0);
+    if (ch < 1 || !bufferListInOut->mNumberBuffers) return;
+
+    if (split && isFloat && bytes == 4 && bufferListInOut->mNumberBuffers >= 2 &&
+        bufferListInOut->mBuffers[0].mData && bufferListInOut->mBuffers[1].mData) {
         float *l = (float *)bufferListInOut->mBuffers[0].mData;
         float *r = (float *)bufferListInOut->mBuffers[1].mData;
         vDSP_vsmul(l, 1, &preGain, l, 1, frames);
         vDSP_vsmul(r, 1, &preGain, r, 1, frames);
         SGDSPProcessExternal(l, r, frames, rate);
-    } else if (bufferListInOut->mNumberBuffers == 1 && bufferListInOut->mBuffers[0].mData) {
-        AudioBuffer *buf = &bufferListInOut->mBuffers[0];
+    } else if (bufferListInOut->mBuffers[0].mData) {
         float scratchL[4096], scratchR[4096];
-        UInt32 ch = buf->mNumberChannels;
-        float *data = (float *)buf->mData;
+        const void *first = bufferListInOut->mBuffers[0].mData;
+        const void *second = (split && bufferListInOut->mNumberBuffers > 1 && bufferListInOut->mBuffers[1].mData)
+            ? bufferListInOut->mBuffers[1].mData : first;
+        void *firstOut = bufferListInOut->mBuffers[0].mData;
+        void *secondOut = (split && bufferListInOut->mNumberBuffers > 1 && bufferListInOut->mBuffers[1].mData)
+            ? bufferListInOut->mBuffers[1].mData : firstOut;
+        UInt32 stride = split ? 1 : ch;
+        UInt32 secondOffset = (!split && ch > 1) ? 1 : 0;
         for (UInt32 done = 0; done < frames;) {
             UInt32 count = MIN(frames - done, (UInt32)4096);
-            if (ch >= 2) {
-                for (UInt32 i = 0; i < count; i++) {
-                    scratchL[i] = data[(done + i) * ch] * preGain;
-                    scratchR[i] = data[(done + i) * ch + 1] * preGain;
-                }
-                SGDSPProcessExternal(scratchL, scratchR, count, rate);
-                for (UInt32 i = 0; i < count; i++) {
-                    data[(done + i) * ch] = scratchL[i];
-                    data[(done + i) * ch + 1] = scratchR[i];
-                }
-            } else {
-                for (UInt32 i = 0; i < count; i++) {
-                    scratchL[i] = data[done + i] * preGain;
-                    scratchR[i] = scratchL[i];
-                }
-                SGDSPProcessExternal(scratchL, scratchR, count, rate);
-                for (UInt32 i = 0; i < count; i++) {
-                    data[done + i] = 0.5f * (scratchL[i] + scratchR[i]);
+            for (UInt32 i = 0; i < count; i++) {
+                UInt32 at = (done + i) * stride;
+                scratchL[i] = ytReadSample(first, at, bytes, isFloat, fraction) * preGain;
+                scratchR[i] = ytReadSample(second, at + secondOffset, bytes, isFloat, fraction) * preGain;
+            }
+            SGDSPProcessExternal(scratchL, scratchR, count, rate);
+            for (UInt32 i = 0; i < count; i++) {
+                UInt32 at = (done + i) * stride;
+                if (ch == 1) {
+                    ytWriteSample(firstOut, at, 0.5f * (scratchL[i] + scratchR[i]), bytes, isFloat, fraction);
+                } else {
+                    ytWriteSample(firstOut, at, scratchL[i], bytes, isFloat, fraction);
+                    ytWriteSample(secondOut, at + secondOffset, scratchR[i], bytes, isFloat, fraction);
                 }
             }
             done += count;
@@ -120,6 +162,9 @@ AVMutableAudioMix *SGYouTubeBuildNormalizedAudioMix(AVAssetTrack *track, double 
     SGYTAudioTapContext *ctx = calloc(1, sizeof(SGYTAudioTapContext));
     ctx->loudnessDB = loudnessDB;
     ctx->sampleRate = 44100.0;
+    ctx->formatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsNonInterleaved;
+    ctx->bytesPerSample = 4;
+    ctx->channels = 2;
 
     MTAudioProcessingTapCallbacks callbacks;
     callbacks.version = kMTAudioProcessingTapCallbacksVersion_0;
@@ -131,7 +176,7 @@ AVMutableAudioMix *SGYouTubeBuildNormalizedAudioMix(AVAssetTrack *track, double 
     callbacks.process = ytTapProcess;
 
     MTAudioProcessingTapRef tap = NULL;
-    if (MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap) != noErr || !tap) {
+    if (MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PreEffects, &tap) != noErr || !tap) {
         free(ctx);
         return nil;
     }
@@ -260,6 +305,9 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self willEnterForeground]; });
     }];
+    [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handleAudioRouteChange]; });
+    }];
     SPTPlayerState *now = SGPlayerState();
     if (now) [self playerStateDidChange:now];
     return self;
@@ -298,8 +346,24 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         AVPlayerItem *item = (AVPlayerItem *)object;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (item == self->_observedAudioItem && item == self->_audioPlayer.currentItem && self.active) {
-                if (item.status == AVPlayerItemStatusFailed) {
+                if (item.status == AVPlayerItemStatusReadyToPlay) {
+                    if (self.audioMode == SGYouTubeMVAudioVideo) {
+                        double liveTarget = [self clampedMediaTarget:[self spotifyPositionSeconds] + self.introOffset + self.manualNudge];
+                        NSUInteger tok = self->_audioSwitchToken;
+                        [self seekAudioToSeconds:liveTarget completion:^{
+                            if (!self.active || self.audioMode != SGYouTubeMVAudioVideo || self->_audioSwitchToken != tok) return;
+                            SGDSPSetMuteSpotifyOutput(YES);
+                            if (![self spotifyIsPaused]) {
+                                [self->_audioPlayer play];
+                            } else {
+                                [self->_audioPlayer pause];
+                            }
+                            [self postStateChanged];
+                        }];
+                    }
+                } else if (item.status == AVPlayerItemStatusFailed) {
                     SGYouTubeLog(@"YT Audio item failed: %@", item.error);
+                    SGDSPSetMuteSpotifyOutput(NO);
                     self.audioMode = SGYouTubeMVAudioTrack;
                     [self stopYouTubeAudio];
                     [self postStateChanged];
@@ -583,36 +647,8 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
     _queuedAudioSeekTarget = NAN;
 
     AVURLAsset *aAsset = SGYouTubeAssetForVariant(_resolved.audioStream, _resolved.userAgent);
-    AVPlayerItem *aItem = [AVPlayerItem playerItemWithAsset:aAsset];
-    aItem.preferredForwardBufferDuration = 6.0;
     double loudness = _resolved.loudnessDB;
     __weak SGMVSyncController *weakSelf = self;
-
-    _observedAudioItem = aItem;
-    [aItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionNew context:nil];
-
-    _audioEndObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
-                                                                       object:aItem
-                                                                        queue:nil
-                                                                   usingBlock:^(NSNotification *note) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            SGMVSyncController *strong = weakSelf;
-            if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo || strong->_audioSwitchToken != token) return;
-            // If MV ends earlier than Spotify's track, unmute Spotify cleanly rather than cutting off the track.
-            [strong stopYouTubeAudio];
-            strong.audioMode = SGYouTubeMVAudioTrack;
-            [strong postStateChanged];
-        });
-    }];
-
-    if (!_audioPlayer) {
-        _audioPlayer = [AVPlayer playerWithPlayerItem:aItem];
-        _audioPlayer.automaticallyWaitsToMinimizeStalling = YES;
-    } else {
-        [_audioPlayer replaceCurrentItemWithPlayerItem:aItem];
-        _audioPlayer.automaticallyWaitsToMinimizeStalling = YES;
-    }
-    _audioPlayer.muted = NO;
 
     [aAsset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
         AVAssetTrack *track = tracks.firstObject;
@@ -620,20 +656,42 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         dispatch_async(dispatch_get_main_queue(), ^{
             SGMVSyncController *strong = weakSelf;
             if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo || strong->_audioSwitchToken != token) return;
-            if (mix) aItem.audioMix = mix;
-            SGDSPSetExternalActive(YES);
-            [AVAudioSession.sharedInstance setActive:YES error:nil];
-            double liveTarget = [strong clampedMediaTarget:[strong spotifyPositionSeconds] + strong.introOffset + strong.manualNudge];
-            [strong seekAudioToSeconds:liveTarget completion:^{
-                if (!strong.active || strong.audioMode != SGYouTubeMVAudioVideo || strong->_audioSwitchToken != token) return;
-                SGDSPSetMuteSpotifyOutput(YES);
-                if (![strong spotifyIsPaused]) {
-                    [strong->_audioPlayer play];
-                } else {
-                    [strong->_audioPlayer pause];
-                }
-                [strong postStateChanged];
+
+            AVPlayerItem *aItem = [AVPlayerItem playerItemWithAsset:aAsset];
+            aItem.preferredForwardBufferDuration = 6.0;
+            // AirPods Pro 2 Spatial Audio / Spatialize Stereo conflicts with MTAudioProcessingTap unless disabled on the item.
+            aItem.allowedAudioSpatializationFormats = AVAudioSpatializationFormatNone;
+            if (mix) {
+                aItem.audioMix = mix;
+                SGDSPSetExternalActive(YES);
+            }
+            float fallbackNorm = isnan(loudness) ? 0.59566f : powf(10.0f, -fmaxf(0.0f, fminf(18.0f, (float)loudness)) / 20.0f);
+
+            strong->_observedAudioItem = aItem;
+            [aItem addObserver:strong forKeyPath:@"status" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:nil];
+
+            strong->_audioEndObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                                                                       object:aItem
+                                                                                        queue:nil
+                                                                                   usingBlock:^(NSNotification *note) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    SGMVSyncController *sc = weakSelf;
+                    if (!sc || !sc.active || sc.audioMode != SGYouTubeMVAudioVideo || sc->_audioSwitchToken != token) return;
+                    // If MV ends earlier than Spotify's track, unmute Spotify cleanly rather than cutting off the track.
+                    [sc stopYouTubeAudio];
+                    sc.audioMode = SGYouTubeMVAudioTrack;
+                    [sc postStateChanged];
+                });
             }];
+
+            if (!strong->_audioPlayer) {
+                strong->_audioPlayer = [AVPlayer playerWithPlayerItem:aItem];
+            } else {
+                [strong->_audioPlayer replaceCurrentItemWithPlayerItem:aItem];
+            }
+            strong->_audioPlayer.automaticallyWaitsToMinimizeStalling = YES;
+            strong->_audioPlayer.muted = NO;
+            strong->_audioPlayer.volume = mix ? 1.0f : fallbackNorm;
         });
     }];
 }
@@ -950,6 +1008,19 @@ static NSArray<NSNumber *> *onsetEnvelope100Hz(const float *pcm, uint32_t count,
         [self syncVideoTick];
         [_videoPlayer play];
     }
+}
+
+- (void)handleAudioRouteChange {
+    if (!_active || _audioMode != SGYouTubeMVAudioVideo) return;
+    __weak SGMVSyncController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SGMVSyncController *strong = weakSelf;
+        if (!strong || !strong.active || strong.audioMode != SGYouTubeMVAudioVideo) return;
+        if (![strong spotifyIsPaused] && strong->_audioPlayer.currentItem.status == AVPlayerItemStatusReadyToPlay) {
+            [strong syncVideoTick];
+            [strong->_audioPlayer play];
+        }
+    });
 }
 
 - (NSString *)syncStatusText {

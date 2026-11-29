@@ -31,6 +31,8 @@
 
 static char kGlassKey, kDimKey, kCloseKey, kMoreKey, kPressKey;
 static const CGFloat kPressScale = 0.92;
+static __weak UIView *sg_ordinaryHeaderHost;
+static BOOL sg_headerTitleHidden;
 
 @interface SGRHeaderPress : NSObject
 @end
@@ -103,6 +105,10 @@ static void glassInside(UIViewController *unit, NSArray<NSArray<NSString *> *> *
     }
 
     if (found > 0) SGRPlayerNoteHeaderHost(host);
+    if (watchMenu == SGRPlayerMenuWatch) {
+        sg_ordinaryHeaderHost = host;
+        if (sg_headerTitleHidden) SGRPlayerSetHeaderTitleHidden(YES, NO);
+    }
 
     static NSMutableSet<NSString *> *logged;
     if (!logged) logged = [NSMutableSet set];
@@ -116,6 +122,55 @@ static void glassInside(UIViewController *unit, NSArray<NSArray<NSString *> *> *
 static void glassHeader(UIViewController *unit, void (*watchMenu)(UIView *)) {
     static const void *keys[] = {&kCloseKey, &kMoreKey};
     glassInside(unit, @[@[@"now-playing-minimize-button", @"mobile-nowplaying-close-button"], @[@"Context menu"]], keys, watchMenu);
+}
+
+UIView *SGRPlayerHeaderHostView(void) {
+    return sg_ordinaryHeaderHost;
+}
+
+static BOOL viewHoldsHeaderCircle(UIView *v) {
+    return objc_getAssociatedObject(v, &kGlassKey) != nil ||
+           SGRFindByIdentifier(v, @"now-playing-minimize-button", &kCloseKey) != nil ||
+           SGRFindByIdentifier(v, @"Context menu", &kMoreKey) != nil;
+}
+
+static UIView *middleHeaderViewIn(UIView *host) {
+    if (!host) return nil;
+    UIView *container = host;
+    if (host.subviews.count == 1 && [host.subviews.firstObject isKindOfClass:UIStackView.class]) {
+        container = host.subviews.firstObject;
+    }
+    CGFloat midX = CGRectGetMidX(container.bounds);
+    UIView *best = nil;
+    CGFloat bestDist = CGFLOAT_MAX;
+    for (UIView *sub in container.subviews) {
+        NSString *cls = NSStringFromClass(sub.class);
+        if ([cls hasPrefix:@"SGR"] || [cls hasPrefix:@"SG"]) continue;
+        if (sub.bounds.size.width < 10) continue;
+        // Skip the close / more buttons and any arranged wrapper containing them.
+        if (objc_getAssociatedObject(sub, &kGlassKey)) continue;
+        CGFloat d = fabs(CGRectGetMidX(sub.frame) - midX);
+        if (CGRectGetMidX(sub.frame) > CGRectGetWidth(container.bounds) * 0.25 &&
+            CGRectGetMidX(sub.frame) < CGRectGetWidth(container.bounds) * 0.75 &&
+            !viewHoldsHeaderCircle(sub) && d < bestDist) {
+            bestDist = d;
+            best = sub;
+        }
+    }
+    return best;
+}
+
+void SGRPlayerSetHeaderTitleHidden(BOOL hidden, BOOL animated) {
+    sg_headerTitleHidden = hidden;
+    UIView *host = sg_ordinaryHeaderHost;
+    if (!host) return;
+    UIView *mid = middleHeaderViewIn(host);
+    if (!mid) return;
+    CGFloat target = hidden ? 0.0 : 1.0;
+    if (fabs(mid.alpha - target) < 0.01) return;
+    void (^apply)(void) = ^{ mid.alpha = target; };
+    if (animated && host.window) SGRAnimate(SGRMotionFade, apply, nil);
+    else apply();
 }
 
 %hook _TtC20NowPlaying_ModesImpl18HeaderElementsUnit

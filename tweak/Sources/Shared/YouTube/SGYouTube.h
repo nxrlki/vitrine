@@ -165,6 +165,59 @@ extern NSNotificationName const SGMVMatchDidUpdateNotification;
 - (NSString *)syncStatusText;
 @end
 
+#pragma mark - Local Saved Music & Playlists Store (Position-Preserving)
+
+extern NSString *const SGYouTubeLikedSongsURI;
+extern NSNotificationName const SGYouTubePlaylistsDidChangeNotification;
+
+@interface SGYouTubePlaylistInfo : NSObject
+@property (nonatomic, copy) NSString *uri;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, copy) NSString *ownerName;
+@property (nonatomic, strong) NSURL *imageURL;
+@property (nonatomic) NSInteger spotifyTrackCount;
+@property (nonatomic) BOOL isLikedSongs;
+@end
+
+@interface SGYouTubePlaylistEntry : NSObject
+@property (nonatomic, copy) NSString *entryID;
+@property (nonatomic, copy) NSString *playlistURI;
+@property (nonatomic, copy) NSString *videoID;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *artist;
+@property (nonatomic, copy) NSString *channelName;
+@property (nonatomic, strong) NSURL *thumbnailURL;
+@property (nonatomic) double durationSeconds;
+@property (nonatomic) NSTimeInterval addedAt;
+@property (nonatomic) NSInteger positionIndex;
+@property (nonatomic, copy) NSString *anchorTrackURI;
+@property (nonatomic) BOOL anchorBefore;
+- (SGYouTubeCandidate *)asCandidate;
+@end
+
+@interface SGYouTubePlaylistStore : NSObject
++ (instancetype)shared;
+- (BOOL)isVideoSavedAnywhere:(NSString *)videoID;
+- (BOOL)isVideo:(NSString *)videoID inPlaylist:(NSString *)playlistURI;
+- (NSArray<NSString *> *)playlistURIsContainingVideo:(NSString *)videoID;
+- (NSArray<SGYouTubePlaylistEntry *> *)entriesForPlaylist:(NSString *)playlistURI;
+- (NSString *)nameForPlaylistURI:(NSString *)playlistURI;
+- (void)noteKnownPlaylistURI:(NSString *)uri name:(NSString *)name imageURL:(NSURL *)imageURL;
+- (void)addCandidate:(SGYouTubeCandidate *)candidate
+          toPlaylist:(NSString *)playlistURI
+        playlistName:(NSString *)name
+               atTop:(BOOL)atTop
+          completion:(void (^)(BOOL ok))done;
+- (void)removeEntryWithID:(NSString *)entryID fromPlaylist:(NSString *)playlistURI;
+- (void)removeVideo:(NSString *)videoID fromPlaylist:(NSString *)playlistURI;
+- (void)moveEntryWithID:(NSString *)entryID inPlaylist:(NSString *)playlistURI delta:(NSInteger)delta;
+- (void)moveEntryWithID:(NSString *)entryID inPlaylist:(NSString *)playlistURI toExtreme:(BOOL)toTop;
+- (void)fetchUserPlaylists:(void (^)(NSArray<SGYouTubePlaylistInfo *> *playlists))completion;
+- (NSArray<NSString *> *)cachedSpotifyTracksForPlaylist:(NSString *)playlistURI;
+- (void)resolveSpotifyTracksForPlaylist:(NSString *)playlistURI
+                             completion:(void (^)(NSArray<NSString *> *trackURIs))completion;
+@end
+
 #pragma mark - Standalone Hybrid YouTube Transport (Concept B)
 
 extern NSNotificationName const SGYouTubeTransportStateDidChangeNotification;
@@ -191,6 +244,10 @@ extern NSNotificationName const SGYouTubeTransportStateDidChangeNotification;
 @property (nonatomic) float playbackRate;
 
 - (void)playCandidate:(SGYouTubeCandidate *)candidate;
+- (void)playFromPlaylistEntry:(SGYouTubePlaylistEntry *)entry
+             followingEntries:(NSArray<SGYouTubePlaylistEntry *> *)following
+          nextSpotifyTrackURI:(NSString *)nextTrackURI
+                  playlistURI:(NSString *)playlistURI;
 - (void)playNextCandidate:(SGYouTubeCandidate *)candidate;
 - (void)addCandidateToQueue:(SGYouTubeCandidate *)candidate;
 - (void)removeUserQueueItemAtIndex:(NSUInteger)index;

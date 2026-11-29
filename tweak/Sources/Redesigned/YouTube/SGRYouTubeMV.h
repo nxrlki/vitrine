@@ -17,5 +17,6 @@ void SGRPresentYouTubeFullPlayer(void);
 void SGRPresentYouTubeQueueSheet(UIViewController *presenter);
 void SGRPresentYouTubeSearch(UIViewController *presenter);
 void SGRPresentYouTubeSearchQuery(UIViewController *presenter, NSString *initialQuery);
+void SGRPresentYouTubePlaylistPicker(id candidate, UIViewController *presenter);
 CGRect SGRYouTubeBarCardFrameIn(UIView *host, CGFloat *radius);
 CGRect SGRYouTubeBarArtworkFrameIn(UIView *host);

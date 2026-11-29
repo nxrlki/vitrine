@@ -301,6 +301,34 @@ static CGFloat screenRadius(void) {
     [CATransaction commit];
 }
 
+- (void)tearDown {
+    _tornDown = YES;
+    UIView *overlay = _overlay;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    overlay.layer.sublayerTransform = CATransform3DIdentity;
+    if (overlay.layer.mask == _mask) overlay.layer.mask = nil;
+    UIView *masked = _masked, *pane = _stripPane;
+    if (_stripMask && masked.layer.mask == _stripMask) masked.layer.mask = nil;
+    pane.alpha = _stripPaneAlpha;
+    _stripMask = nil;
+    _stripPart = nil;
+    _stripPane = nil;
+    if (!_follows) overlay.alpha = _spotifyAlpha;
+    if (overlay && !_follows) overlay.frame = _spotifyFrame;
+    if (!overlay.layer.backgroundColor) overlay.layer.backgroundColor = _overlayColor;
+    CGColorRelease(_overlayColor);
+    _overlayColor = NULL;
+    [_sheet removeFromSuperview];
+    [_cover removeFromSuperview];
+    [CATransaction commit];
+    if (_coverHidden) SGRPlayerSetCoverHidden(NO);
+    _coverHidden = NO;
+    _cover = nil;
+}
+
+@end
+
 static __weak UIView *sg_playerOverlay, *sg_npvView, *sg_headerHost;
 static __weak id sg_activeFollower;
 static NSUInteger sg_healGen;
@@ -569,34 +597,6 @@ void SGRSchedulePlayerGlassHeal(NSString *reason) {
         healPlayerGlassNow(tag);
     });
 }
-
-- (void)tearDown {
-    _tornDown = YES;
-    UIView *overlay = _overlay;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    overlay.layer.sublayerTransform = CATransform3DIdentity;
-    if (overlay.layer.mask == _mask) overlay.layer.mask = nil;
-    UIView *masked = _masked, *pane = _stripPane;
-    if (_stripMask && masked.layer.mask == _stripMask) masked.layer.mask = nil;
-    pane.alpha = _stripPaneAlpha;
-    _stripMask = nil;
-    _stripPart = nil;
-    _stripPane = nil;
-    if (!_follows) overlay.alpha = _spotifyAlpha;
-    if (overlay && !_follows) overlay.frame = _spotifyFrame;
-    if (!overlay.layer.backgroundColor) overlay.layer.backgroundColor = _overlayColor;
-    CGColorRelease(_overlayColor);
-    _overlayColor = NULL;
-    [_sheet removeFromSuperview];
-    [_cover removeFromSuperview];
-    [CATransaction commit];
-    if (_coverHidden) SGRPlayerSetCoverHidden(NO);
-    _coverHidden = NO;
-    _cover = nil;
-}
-
-@end
 
 static char kMorphKey;
 

@@ -34,6 +34,7 @@
 #import "SGRGlass.h"
 #import "SGRGlassMotion.h"
 #import "SGRGlyph.h"
+#import "SGRMediaModeSegment.h"
 #import "SGRActionRow.h"
 #import "SGRDownload.h"
 #import "SGRHeaderInfo.h"

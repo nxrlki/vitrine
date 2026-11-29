@@ -7,9 +7,14 @@
 #import "Headers/SPTPlayer.h"
 #import "Shared/AudioEffects/AudioEffects.h"
 #import "Shared/Lyrics/Lyrics.h"
+#import "Shared/Navigation/Links.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/SpeedPitch.h"
 #import "SGYouTube.h"
+
+@interface NSObject (SGYTPlaylistHandoff)
+- (void)playTrack:(NSURL *)track fromContext:(NSURL *)context;
+@end
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <math.h>
@@ -73,6 +78,8 @@ static void notifyExternalStateChanged(void) {
     UIImage *_artworkImage;
     NSString *_artworkVideoID;
     BOOL _syncingSpeed;
+    NSString *_playlistReturnTrackURI;
+    NSString *_playlistReturnContextURI;
 
     id _cmdPlay;
     id _cmdPause;
@@ -110,6 +117,9 @@ static void notifyExternalStateChanged(void) {
     [NSNotificationCenter.defaultCenter addObserverForName:SGPlayerSpeedPitchDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self syncSpeedAndPitchFromSettings]; });
     }];
+    [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handleAudioRouteChange]; });
+    }];
     return self;
 }
 
@@ -132,6 +142,8 @@ static void notifyExternalStateChanged(void) {
 
 - (void)playCandidate:(SGYouTubeCandidate *)candidate {
     if (!candidate.videoID.length || !SGEnabled(SGKeyYouTubeEnabled)) return;
+    _playlistReturnTrackURI = nil;
+    _playlistReturnContextURI = nil;
     if (_currentTrack && ![_currentTrack.videoID isEqualToString:candidate.videoID]) {
         [_history addObject:_currentTrack];
         if (_history.count > 40) [_history removeObjectAtIndex:0];
@@ -277,59 +289,65 @@ static void notifyExternalStateChanged(void) {
         return;
     }
 
-    AVPlayerItem *aItem = [AVPlayerItem playerItemWithAsset:aAsset];
-    aItem.preferredForwardBufferDuration = 8.0;
-    aItem.audioTimePitchAlgorithm = SGPlayerPitchFollowsSpeed()
-        ? AVAudioTimePitchAlgorithmVarispeed
-        : AVAudioTimePitchAlgorithmTimeDomain;
-    _observedAudioItem = aItem;
-    [aItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:nil];
-
     NSUInteger gen = _generation;
     __weak SGYouTubeTransport *weakSelf = self;
-    _audioEndObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
-                                                                       object:aItem
-                                                                        queue:nil
-                                                                   usingBlock:^(NSNotification *note) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            SGYouTubeTransport *strong = weakSelf;
-            if (!strong || !strong.active || strong->_generation != gen) return;
-            [strong handleTrackEnded];
-        });
-    }];
-
-    if (!_audioPlayer) {
-        _audioPlayer = [AVPlayer playerWithPlayerItem:aItem];
-        _audioPlayer.automaticallyWaitsToMinimizeStalling = YES;
-    } else {
-        [_audioPlayer replaceCurrentItemWithPlayerItem:aItem];
-        _audioPlayer.automaticallyWaitsToMinimizeStalling = YES;
-    }
-    _audioPlayer.muted = NO;
-
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:nil];
     [AVAudioSession.sharedInstance setActive:YES error:nil];
 
+    void (^attachItem)(AVPlayerItem *, AVMutableAudioMix *, float) = ^(AVPlayerItem *aItem, AVMutableAudioMix *mix, float vol) {
+        if (!self.active || self->_generation != gen) return;
+        aItem.preferredForwardBufferDuration = 8.0;
+        aItem.allowedAudioSpatializationFormats = AVAudioSpatializationFormatNone;
+        aItem.audioTimePitchAlgorithm = SGPlayerPitchFollowsSpeed()
+            ? AVAudioTimePitchAlgorithmVarispeed
+            : AVAudioTimePitchAlgorithmTimeDomain;
+        if (mix) aItem.audioMix = mix;
+
+        self->_observedAudioItem = aItem;
+        [aItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:nil];
+        self->_audioEndObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                                                                   object:aItem
+                                                                                    queue:nil
+                                                                               usingBlock:^(NSNotification *note) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                SGYouTubeTransport *strong = weakSelf;
+                if (!strong || !strong.active || strong->_generation != gen) return;
+                [strong handleTrackEnded];
+            });
+        }];
+
+        if (!self->_audioPlayer) {
+            self->_audioPlayer = [AVPlayer playerWithPlayerItem:aItem];
+        } else {
+            [self->_audioPlayer replaceCurrentItemWithPlayerItem:aItem];
+        }
+        self->_audioPlayer.automaticallyWaitsToMinimizeStalling = YES;
+        self->_audioPlayer.muted = NO;
+        self->_audioPlayer.volume = vol;
+        SGDSPSetExternalActive(mix != nil);
+        if (self->_wantPlaying) {
+            self->_audioPlayer.rate = self.playbackRate;
+            [self->_audioPlayer play];
+            self->_audioPlayer.rate = self.playbackRate;
+        }
+    };
+
     if (usesTap) {
         double loudness = resolved.loudnessDB;
+        float fallbackNorm = isnan(loudness) ? 0.59566f : powf(10.0f, -fmaxf(0.0f, fminf(18.0f, (float)loudness)) / 20.0f);
         [aAsset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
             AVAssetTrack *track = tracks.firstObject;
             AVMutableAudioMix *mix = SGYouTubeBuildNormalizedAudioMix(track, loudness);
             dispatch_async(dispatch_get_main_queue(), ^{
                 SGYouTubeTransport *strong = weakSelf;
-                if (!strong || !strong.active || strong->_generation != gen || strong->_audioPlayer.currentItem != aItem) return;
-                if (mix) aItem.audioMix = mix;
-                SGDSPSetExternalActive(YES);
-                if (strong->_wantPlaying) {
-                    strong->_audioPlayer.rate = strong.playbackRate;
-                    [strong->_audioPlayer play];
-                    strong->_audioPlayer.rate = strong.playbackRate;
-                }
+                if (!strong || !strong.active || strong->_generation != gen) return;
+                AVPlayerItem *aItem = [AVPlayerItem playerItemWithAsset:aAsset];
+                attachItem(aItem, mix, mix ? 1.0f : fallbackNorm);
             });
         }];
     } else {
-        SGDSPSetExternalActive(NO);
-        if (_wantPlaying) [_audioPlayer play];
+        AVPlayerItem *aItem = [AVPlayerItem playerItemWithAsset:aAsset];
+        attachItem(aItem, nil, 1.0f);
     }
 }
 
@@ -575,7 +593,23 @@ static void notifyExternalStateChanged(void) {
     if (_uQueue.count > 0) {
         SGYouTubeCandidate *next = _uQueue.firstObject;
         [_uQueue removeObjectAtIndex:0];
-        [self playCandidate:next];
+        [self playInternalCandidate:next isRetry:NO recordHistory:YES];
+        return;
+    }
+    if (_playlistReturnTrackURI.length) {
+        NSString *trackURI = _playlistReturnTrackURI;
+        NSString *ctxURI = _playlistReturnContextURI;
+        _playlistReturnTrackURI = nil;
+        _playlistReturnContextURI = nil;
+        [self stop];
+        NSURL *u = [NSURL URLWithString:trackURI];
+        id spPlayer = SGPlayer();
+        if (u && [spPlayer respondsToSelector:@selector(playTrack:fromContext:)]) {
+            NSURL *cu = ctxURI.length ? [NSURL URLWithString:ctxURI] : nil;
+            [(id)spPlayer performSelector:@selector(playTrack:fromContext:) withObject:u withObject:cu];
+            return;
+        }
+        if (u) SGOpenSpotifyURI(u);
         return;
     }
     if (SGFlag(SGKeyYouTubeAutoplay, YES)) {
@@ -893,6 +927,23 @@ static void notifyExternalStateChanged(void) {
         [self seekVideoToSeconds:[self currentTimeSeconds] accurate:YES];
         [_videoPlayer play];
     }
+}
+
+- (void)handleAudioRouteChange {
+    if (!_active || !_wantPlaying) return;
+    __weak SGYouTubeTransport *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SGYouTubeTransport *strong = weakSelf;
+        if (!strong || !strong.active || !strong->_wantPlaying) return;
+        if (strong->_audioPlayer.currentItem.status == AVPlayerItemStatusReadyToPlay) {
+            [strong->_audioPlayer play];
+            strong->_audioPlayer.rate = strong.playbackRate;
+        }
+        if (strong.videoSurfaceVisible && !strong->_inBackground && strong.videoPlayer.currentItem.status == AVPlayerItemStatusReadyToPlay) {
+            [strong seekVideoToSeconds:[strong currentTimeSeconds] accurate:YES];
+            [strong.videoPlayer play];
+        }
+    });
 }
 
 - (void)tearDownPlayersKeepingQueues:(BOOL)keepQueues {

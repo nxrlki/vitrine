@@ -5,18 +5,18 @@
 #import "Redesigned/Player/Player.h"
 #import "Settings/SGModPage.h"
 #import "Settings/SGPageStyle.h"
+#import "Shared/Player/PlayerSettings.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/YouTube/SGYouTube.h"
 #import "SGRYouTubeMV.h"
 
-static const void *kToggleGlassKey = &kToggleGlassKey;
-
 static __weak UIView *sg_npvHost;
 static SGRVideoSurfaceView *sg_surfaceView;
-static UIButton *sg_togglePill;
+static SGRMediaModeSegment *sg_modeSegment;
 static BOOL sg_overlayInstalled;
 static BOOL sg_surfaceShown;
-static BOOL sg_pillShown;
+static BOOL sg_segmentShown;
+static BOOL sg_hidCoverForMV;
 
 #pragma mark - Manual YouTube MV Picker Sheet
 
@@ -296,41 +296,19 @@ NSArray<UIMenuElement *> *SGRYouTubePlayerMenuItems(UIView *moreButton) {
 #pragma mark - Now Playing MV Toggle & Artwork Surface Overlay
 
 static void ensureOverlayViews(void) {
-    if (!sg_togglePill) {
-        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-        cfg.baseForegroundColor = UIColor.whiteColor;
-        cfg.image = [UIImage systemImageNamed:@"play.rectangle.fill"];
-        cfg.preferredSymbolConfigurationForImage =
-            [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
-        cfg.title = @"Video";
-        cfg.imagePadding = 6.0;
-        cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
-        cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
-            NSMutableDictionary *attrs = [incoming mutableCopy];
-            attrs[NSFontAttributeName] = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
-            return attrs;
-        };
-        sg_togglePill = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
-        sg_togglePill.clipsToBounds = NO;
-        [sg_togglePill sizeToFit];
-        CGSize sz = CGSizeMake(ceil(sg_togglePill.bounds.size.width) + 6, 30.0);
-        sg_togglePill.bounds = CGRectMake(0, 0, sz.width, sz.height);
-        SGRGlassCapsuleInside(sg_togglePill, kToggleGlassKey, sz, NO);
-        [sg_togglePill addAction:[UIAction actionWithHandler:^(UIAction *action) {
-            SGRAnimate(SGRMotionPress, ^{ sg_togglePill.transform = CGAffineTransformMakeScale(0.94, 0.94); }, nil);
-        }] forControlEvents:UIControlEventTouchDown];
-        [sg_togglePill addAction:[UIAction actionWithHandler:^(UIAction *action) {
-            SGRAnimate(SGRMotionPress, ^{ sg_togglePill.transform = CGAffineTransformIdentity; }, nil);
-        }] forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-        [sg_togglePill addAction:[UIAction actionWithHandler:^(UIAction *action) {
-            SGRAnimate(SGRMotionPress, ^{ sg_togglePill.transform = CGAffineTransformIdentity; }, nil);
+    if (!sg_modeSegment) {
+        sg_modeSegment = [SGRMediaModeSegment new];
+        sg_modeSegment.hidden = YES;
+        sg_modeSegment.alpha = 0.0;
+        sg_modeSegment.onSelect = ^(NSInteger idx) {
             SGMVSyncController *sync = [SGMVSyncController shared];
-            if (sync.currentTrackMatch) {
-                [sync startForCurrentTrackWithMatch:sync.currentTrackMatch];
+            if (idx == 1) {
+                if (sync.currentTrackMatch) [sync startForCurrentTrackWithMatch:sync.currentTrackMatch];
+                else SGRYouTubePresentVideoPicker(sg_modeSegment);
             } else {
-                SGRYouTubePresentVideoPicker(sg_togglePill);
+                [sync stopRestoringSpotify:YES];
             }
-        }] forControlEvents:UIControlEventTouchUpInside];
+        };
     }
 
     if (!sg_surfaceView) {
@@ -364,20 +342,25 @@ static void updateMVOverlay(BOOL animated) {
     BOOL enabled = host && host.window && SGEnabled(SGKeyYouTubeEnabled);
     if (!enabled) {
         sg_surfaceShown = NO;
-        sg_pillShown = NO;
+        sg_segmentShown = NO;
         sync.surfaceVisible = NO;
         SGRPlayerMotionSetMVShowing(NO);
+        SGRPlayerSetHeaderTitleHidden(NO, NO);
+        if (sg_hidCoverForMV) {
+            sg_hidCoverForMV = NO;
+            SGRPlayerSetCoverHidden(NO);
+        }
         if (sg_surfaceView) {
             sg_surfaceView.hidden = YES;
             sg_surfaceView.alpha = 0.0;
             sg_surfaceView.transform = CGAffineTransformIdentity;
             [sg_surfaceView removeFromSuperview];
         }
-        if (sg_togglePill) {
-            sg_togglePill.hidden = YES;
-            sg_togglePill.alpha = 0.0;
-            sg_togglePill.transform = CGAffineTransformIdentity;
-            [sg_togglePill removeFromSuperview];
+        if (sg_modeSegment) {
+            sg_modeSegment.hidden = YES;
+            sg_modeSegment.alpha = 0.0;
+            sg_modeSegment.transform = CGAffineTransformIdentity;
+            [sg_modeSegment removeFromSuperview];
         }
         return;
     }
@@ -390,16 +373,26 @@ static void updateMVOverlay(BOOL animated) {
 
     if (CGRectIsNull(col) || col.size.width < 120) {
         sg_surfaceShown = NO;
-        sg_pillShown = NO;
+        sg_segmentShown = NO;
         sync.surfaceVisible = NO;
         sg_surfaceView.hidden = YES;
-        sg_togglePill.hidden = YES;
+        sg_modeSegment.hidden = YES;
+        SGRPlayerSetHeaderTitleHidden(NO, NO);
+        if (sg_hidCoverForMV) {
+            sg_hidCoverForMV = NO;
+            SGRPlayerSetCoverHidden(NO);
+        }
         return;
     }
 
     BOOL wantSurface = mvActive && !lyricsOpen;
-    BOOL wantPill = !mvActive && !lyricsOpen && sync.currentTrackMatch != nil;
+    BOOL wantSegment = !lyricsOpen && !SGHidden(SGKeyHideVideoSwitch) && (sync.currentTrackMatch != nil || mvActive);
     sync.surfaceVisible = wantSurface;
+
+    if (wantSurface != sg_hidCoverForMV) {
+        sg_hidCoverForMV = wantSurface;
+        SGRPlayerSetCoverHidden(wantSurface);
+    }
 
     // Position surface using bounds + center so ongoing scale transforms stay intact.
     if (wantSurface || sg_surfaceShown) {
@@ -419,27 +412,29 @@ static void updateMVOverlay(BOOL animated) {
         }
     }
 
-    // Position Video toggle pill at the bottom-trailing corner of the cover square via center.
-    CGRect cover = SGRPlayerCoverFrameIn(host);
-    CGRect pillSquare = (!CGRectIsNull(cover) && cover.size.width > 100)
-        ? cover
-        : CGRectMake(col.origin.x, col.origin.y + floor((col.size.height - col.size.width) * 0.5), col.size.width, col.size.width);
-    CGSize pillSz = sg_togglePill.bounds.size;
-    if (wantPill || sg_pillShown) {
-        if (sg_togglePill.superview != host) [host addSubview:sg_togglePill];
-        SGRGlassCapsuleInside(sg_togglePill, kToggleGlassKey, pillSz, NO);
-        CGPoint targetPC = CGPointMake(CGRectGetMaxX(pillSquare) - pillSz.width * 0.5 - 12.0,
-                                       CGRectGetMaxY(pillSquare) - pillSz.height * 0.5 - 12.0);
-        if (fabs(sg_togglePill.center.x - targetPC.x) > 0.5 || fabs(sg_togglePill.center.y - targetPC.y) > 0.5) {
-            sg_togglePill.center = targetPC;
+    // Position Apple Music style "Song | Video" Liquid Glass switch centered in the player's header row.
+    UIView *headerHost = SGRPlayerHeaderHostView();
+    UIView *segParent = (headerHost && headerHost.window == host.window) ? headerHost : host;
+    if (wantSegment || sg_segmentShown) {
+        if (sg_modeSegment.superview != segParent) [segParent addSubview:sg_modeSegment];
+        CGFloat segY = (segParent == headerHost)
+            ? CGRectGetMidY(headerHost.bounds)
+            : (MAX(host.safeAreaInsets.top, 44.0) + 4.0 + SGRGlassCircleSize * 0.5);
+        CGPoint targetSC = CGPointMake(round(segParent.bounds.size.width * 0.5), round(segY));
+        if (fabs(sg_modeSegment.center.x - targetSC.x) > 0.5 || fabs(sg_modeSegment.center.y - targetSC.y) > 0.5) {
+            sg_modeSegment.center = targetSC;
         }
-        if (wantPill) [host bringSubviewToFront:sg_togglePill];
+        if (wantSegment) {
+            [segParent bringSubviewToFront:sg_modeSegment];
+            [sg_modeSegment setSelectedIndex:(mvActive ? 1 : 0) animated:animated];
+        }
     }
+    SGRPlayerSetHeaderTitleHidden(wantSegment, animated);
 
     if (wantSurface != sg_surfaceShown) {
         sg_surfaceShown = wantSurface;
-        CGAffineTransform fromScale = SGRReduceMotion() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.92, 0.92);
-        CGAffineTransform exitScale = SGRReduceMotion() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.94, 0.94);
+        CGAffineTransform fromScale = SGRReduceMotion() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.94, 0.94);
+        CGAffineTransform exitScale = SGRReduceMotion() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.95, 0.95);
         if (wantSurface) {
             if (sg_surfaceView.hidden) {
                 sg_surfaceView.hidden = NO;
@@ -447,29 +442,25 @@ static void updateMVOverlay(BOOL animated) {
                 sg_surfaceView.transform = fromScale;
             }
             if (animated && host.window) {
-                [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0
-                                    options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                                 animations:^{
+                SGRAnimate(SGRMotionLayout, ^{
                     sg_surfaceView.alpha = 1.0;
                     sg_surfaceView.transform = CGAffineTransformIdentity;
-                } completion:nil];
+                }, nil);
             } else {
                 sg_surfaceView.alpha = 1.0;
                 sg_surfaceView.transform = CGAffineTransformIdentity;
             }
         } else {
             if (animated && host.window) {
-                [UIView animateWithDuration:0.22 delay:0
-                                    options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                                 animations:^{
+                SGRAnimate(SGRMotionFade, ^{
                     sg_surfaceView.alpha = 0.0;
                     sg_surfaceView.transform = exitScale;
-                } completion:^(BOOL finished) {
+                }, ^(BOOL finished) {
                     if (!sg_surfaceShown) {
                         sg_surfaceView.hidden = YES;
                         sg_surfaceView.transform = CGAffineTransformIdentity;
                     }
-                }];
+                });
             } else {
                 sg_surfaceView.alpha = 0.0;
                 sg_surfaceView.transform = CGAffineTransformIdentity;
@@ -478,43 +469,39 @@ static void updateMVOverlay(BOOL animated) {
         }
     }
 
-    if (wantPill != sg_pillShown) {
-        sg_pillShown = wantPill;
-        CGAffineTransform pillFrom = SGRReduceMotion() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.92, 0.92);
-        if (wantPill) {
-            if (sg_togglePill.hidden) {
-                sg_togglePill.hidden = NO;
-                sg_togglePill.alpha = 0.0;
-                sg_togglePill.transform = pillFrom;
+    if (wantSegment != sg_segmentShown) {
+        sg_segmentShown = wantSegment;
+        CGAffineTransform segFrom = SGRReduceMotion() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.95, 0.95);
+        if (wantSegment) {
+            if (sg_modeSegment.hidden) {
+                sg_modeSegment.hidden = NO;
+                sg_modeSegment.alpha = 0.0;
+                sg_modeSegment.transform = segFrom;
             }
-            if (animated && host.window) {
-                [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0
-                                    options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                                 animations:^{
-                    sg_togglePill.alpha = 1.0;
-                    sg_togglePill.transform = CGAffineTransformIdentity;
-                } completion:nil];
+            if (animated && segParent.window) {
+                SGRAnimate(SGRMotionRespond, ^{
+                    sg_modeSegment.alpha = 1.0;
+                    sg_modeSegment.transform = CGAffineTransformIdentity;
+                }, nil);
             } else {
-                sg_togglePill.alpha = 1.0;
-                sg_togglePill.transform = CGAffineTransformIdentity;
+                sg_modeSegment.alpha = 1.0;
+                sg_modeSegment.transform = CGAffineTransformIdentity;
             }
         } else {
-            if (animated && host.window) {
-                [UIView animateWithDuration:0.16 delay:0
-                                    options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                                 animations:^{
-                    sg_togglePill.alpha = 0.0;
-                    sg_togglePill.transform = pillFrom;
-                } completion:^(BOOL finished) {
-                    if (!sg_pillShown) {
-                        sg_togglePill.hidden = YES;
-                        sg_togglePill.transform = CGAffineTransformIdentity;
+            if (animated && segParent.window) {
+                SGRAnimate(SGRMotionExit, ^{
+                    sg_modeSegment.alpha = 0.0;
+                    sg_modeSegment.transform = segFrom;
+                }, ^(BOOL finished) {
+                    if (!sg_segmentShown) {
+                        sg_modeSegment.hidden = YES;
+                        sg_modeSegment.transform = CGAffineTransformIdentity;
                     }
-                }];
+                });
             } else {
-                sg_togglePill.alpha = 0.0;
-                sg_togglePill.transform = CGAffineTransformIdentity;
-                sg_togglePill.hidden = YES;
+                sg_modeSegment.alpha = 0.0;
+                sg_modeSegment.transform = CGAffineTransformIdentity;
+                sg_modeSegment.hidden = YES;
             }
         }
     }
@@ -554,8 +541,10 @@ void SGRYouTubePlayerLyricsChanged(void) {
 %end
 
 %ctor {
-    if (!SGRedesignedUI() || sg_overlayInstalled) return;
+    if (!SGRedesignedUI()) return;
+    if (sg_overlayInstalled) return;
     sg_overlayInstalled = YES;
+    %init;
     [NSNotificationCenter.defaultCenter addObserverForName:SGMVStateDidChangeNotification object:nil queue:nil
                                                 usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ updateMVOverlay(sg_npvHost.window != nil); });

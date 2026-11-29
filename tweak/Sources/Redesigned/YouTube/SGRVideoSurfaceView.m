@@ -179,7 +179,6 @@ static NSString *formatMMSS(double seconds) {
     UIButton *_fullscreenBtn;
 
     UIView *_stripView;
-    UIButton *_closeBtn;
     UIButton *_audioBtn;
     UIButton *_nudgeBtn;
     UIButton *_pickerBtn;
@@ -251,11 +250,6 @@ static NSString *formatMMSS(double seconds) {
     _stripView.clipsToBounds = NO;
     [self addSubview:_stripView];
 
-    _closeBtn = makeGlassPillButton(@"Artwork", @"photo.on.rectangle", NO, NO);
-    [_closeBtn addTarget:self action:@selector(handleClose) forControlEvents:UIControlEventTouchUpInside];
-    attachPressFeedback(_closeBtn);
-    [_stripView addSubview:_closeBtn];
-
     _audioBtn = makeGlassPillButton(@"Track Audio", @"waveform", NO, NO);
     [_audioBtn addTarget:self action:@selector(handleAudioToggle) forControlEvents:UIControlEventTouchUpInside];
     attachPressFeedback(_audioBtn);
@@ -318,12 +312,8 @@ static NSString *formatMMSS(double seconds) {
 - (void)setStandaloneMode:(BOOL)standaloneMode {
     if (_standaloneMode == standaloneMode) return;
     _standaloneMode = standaloneMode;
-    UIButtonConfiguration *pCfg = _pickerBtn.configuration;
-    if (pCfg) {
-        pCfg.image = [UIImage systemImageNamed:(standaloneMode ? @"list.bullet" : @"film")];
-        _pickerBtn.configuration = pCfg;
-    }
-    _pickerBtn.accessibilityLabel = standaloneMode ? @"Up Next Queue" : @"Choose Music Video";
+    _stripView.hidden = standaloneMode;
+    _syncLabel.hidden = standaloneMode;
     _audioBtn.hidden = standaloneMode;
     _nudgeBtn.hidden = standaloneMode;
     [self refreshState];
@@ -347,10 +337,15 @@ static NSString *formatMMSS(double seconds) {
     _controlsVisible = shown;
     [_hideTimer invalidate];
     _hideTimer = nil;
+    CGFloat stripAlpha = (_standaloneMode || !shown) ? 0.0 : 1.0;
+    BOOL stripInteractive = (!_standaloneMode && shown);
     void (^apply)(void) = ^{
         self->_controlsOverlay.alpha = shown ? 1.0 : 0.0;
         self->_controlsOverlay.userInteractionEnabled = shown;
         self->_topScrim.opacity = shown ? 1.0f : 0.0f;
+        self->_stripView.alpha = stripAlpha;
+        self->_stripView.userInteractionEnabled = stripInteractive;
+        self->_syncLabel.alpha = stripAlpha;
     };
     if (animated) SGRAnimate(shown ? SGRMotionRespond : SGRMotionFade, apply, nil);
     else apply();
@@ -371,10 +366,6 @@ static NSString *formatMMSS(double seconds) {
     _hideTimer = [NSTimer scheduledTimerWithTimeInterval:kControlHideDelay repeats:NO block:^(NSTimer *timer) {
         [weakSelf setControlsShown:NO animated:YES];
     }];
-}
-
-- (void)handleClose {
-    if (self.onClose) self.onClose();
 }
 
 - (void)handlePicker {
@@ -468,16 +459,16 @@ static NSString *formatMMSS(double seconds) {
     });
 
     if (_standaloneMode) {
-        SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+        _stripView.hidden = YES;
+        _syncLabel.hidden = YES;
         _audioBtn.hidden = YES;
         _nudgeBtn.hidden = YES;
-        updateGlassPillButton(_closeBtn, @"Cover", @"photo.on.rectangle", NO, NO);
-        _syncLabel.text = [xt audioStatusText];
     } else {
         SGMVSyncController *sync = [SGMVSyncController shared];
+        _stripView.hidden = NO;
+        _syncLabel.hidden = NO;
         _audioBtn.hidden = NO;
         _nudgeBtn.hidden = NO;
-        updateGlassPillButton(_closeBtn, @"Artwork", @"photo.on.rectangle", NO, NO);
         BOOL isVideoAudio = (sync.audioMode == SGYouTubeMVAudioVideo);
         updateGlassPillButton(_audioBtn, isVideoAudio ? @"Video Audio" : @"Track Audio",
                               isVideoAudio ? @"speaker.wave.2.fill" : @"waveform", isVideoAudio, NO);
@@ -515,14 +506,16 @@ static NSString *formatMMSS(double seconds) {
     if (aspect < 1.0 || aspect > 2.4) aspect = 16.0 / 9.0;
 
     CGFloat w = bounds.size.width;
-    CGFloat stripGap = 14.0;
-    CGFloat labelGap = 6.0;
-    CGFloat labelH = 16.0;
-    CGFloat maxCardH = MAX(120.0, bounds.size.height - stripGap - kPillHeight - labelGap - labelH);
+    CGFloat stripGap = _standaloneMode ? 0.0 : 14.0;
+    CGFloat labelGap = _standaloneMode ? 0.0 : 6.0;
+    CGFloat labelH = _standaloneMode ? 0.0 : 16.0;
+    CGFloat stripH = _standaloneMode ? 0.0 : kPillHeight;
+    CGFloat extraH = stripGap + stripH + labelGap + labelH;
+    CGFloat maxCardH = MAX(120.0, bounds.size.height - extraH);
     CGFloat h = MIN(maxCardH, round(w / aspect));
-    if (h < 120.0) h = MIN(bounds.size.height - kPillHeight - stripGap, round(w * 9.0 / 16.0));
+    if (h < 120.0) h = MIN(bounds.size.height - extraH, round(w * 9.0 / 16.0));
 
-    CGFloat totalH = h + stripGap + kPillHeight + labelGap + labelH;
+    CGFloat totalH = h + extraH;
     CGFloat cardY = MAX(0.0, floor((bounds.size.height - totalH) * 0.5));
     CGRect cardRect = CGRectMake(0, cardY, w, h);
 
@@ -548,43 +541,27 @@ static NSString *formatMMSS(double seconds) {
     _qualityBtn.center = CGPointMake(pad + qW * 0.5, pad + kPillHeight * 0.5);
     _fullscreenBtn.center = CGPointMake(cardRect.size.width - pad - kCircleSide * 0.5, pad + kPillHeight * 0.5);
 
-    CGFloat gap = 8.0;
-    CGFloat stripY = CGRectGetMaxY(cardRect) + stripGap;
-    _stripView.frame = CGRectMake(0, stripY, w, kPillHeight);
-    CGFloat midY = kPillHeight * 0.5;
-
-    if (_standaloneMode) {
-        CGFloat rowW = _closeBtn.bounds.size.width + gap + kCircleSide;
-        CGFloat x = MAX(0.0, floor((w - rowW) * 0.5));
-        _closeBtn.center = CGPointMake(x + _closeBtn.bounds.size.width * 0.5, midY);
-        x += _closeBtn.bounds.size.width + gap;
-        _pickerBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
-    } else {
-        CGFloat rowW = _closeBtn.bounds.size.width + gap + _audioBtn.bounds.size.width + gap + kCircleSide + gap + kCircleSide;
-        CGFloat x = MAX(0.0, floor((w - rowW) * 0.5));
-        _closeBtn.center = CGPointMake(x + _closeBtn.bounds.size.width * 0.5, midY);
-        x += _closeBtn.bounds.size.width + gap;
-
-        _audioBtn.center = CGPointMake(x + _audioBtn.bounds.size.width * 0.5, midY);
-        x += _audioBtn.bounds.size.width + gap;
-
-        _nudgeBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
-        x += kCircleSide + gap;
-
-        _pickerBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
-    }
-
-    // Re-assert glass at subviews[0] after UIButtonConfiguration layout updates (SGRGlass.m:104).
     SGRGlassCapsuleInside(_qualityBtn, kMVGlassKey, _qualityBtn.bounds.size, NO);
     SGRGlassInside(_fullscreenBtn, kMVGlassKey, kCircleSide);
-    SGRGlassCapsuleInside(_closeBtn, kMVGlassKey, _closeBtn.bounds.size, NO);
+
     if (!_standaloneMode) {
+        CGFloat gap = 8.0;
+        CGFloat stripY = CGRectGetMaxY(cardRect) + stripGap;
+        _stripView.frame = CGRectMake(0, stripY, w, kPillHeight);
+        CGFloat midY = kPillHeight * 0.5;
+        CGFloat rowW = _audioBtn.bounds.size.width + gap + kCircleSide + gap + kCircleSide;
+        CGFloat x = MAX(0.0, floor((w - rowW) * 0.5));
+        _audioBtn.center = CGPointMake(x + _audioBtn.bounds.size.width * 0.5, midY);
+        x += _audioBtn.bounds.size.width + gap;
+        _nudgeBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
+        x += kCircleSide + gap;
+        _pickerBtn.center = CGPointMake(x + kCircleSide * 0.5, midY);
+
         SGRGlassCapsuleInside(_audioBtn, kMVGlassKey, _audioBtn.bounds.size, [SGMVSyncController shared].audioMode == SGYouTubeMVAudioVideo);
         SGRGlassInside(_nudgeBtn, kMVGlassKey, kCircleSide);
+        SGRGlassInside(_pickerBtn, kMVGlassKey, kCircleSide);
+        _syncLabel.frame = CGRectMake(8, CGRectGetMaxY(_stripView.frame) + labelGap, MAX(0, w - 16), labelH);
     }
-    SGRGlassInside(_pickerBtn, kMVGlassKey, kCircleSide);
-
-    _syncLabel.frame = CGRectMake(8, CGRectGetMaxY(_stripView.frame) + labelGap, MAX(0, w - 16), labelH);
 }
 
 @end
