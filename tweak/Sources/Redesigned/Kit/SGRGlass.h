@@ -47,6 +47,9 @@ CGFloat SGRTitleWidth(UILabel *label);
 // The solid shape Reduce Transparency puts in its place has no effect and fades by its own alpha. Animates
 // in the caller's animation.
 void SGRShowGlass(UIView *shape, BOOL shown);
+// Rebuilds active UIVisualEffectView instances under `root` synchronously while preserving each view's
+// UICornerConfiguration / SDF capsule shape, restoring glass backdrops after cancelled transitions.
+void SGRRebuildGlassIn(UIView *root);
 // Glass behind a flat box Spotify draws as a grey rounded rect (a search field, a sort button): the box is
 // cleared and made a capsule, and a glass capsule goes inside it. `prominent` lays in the white film SGRGlassCapsuleInside
 // gives a prominent shape, for a box that floats over a page it scrolls above (a search field over the list under it),

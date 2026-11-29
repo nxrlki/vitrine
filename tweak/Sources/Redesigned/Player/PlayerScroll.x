@@ -13,6 +13,7 @@
 // band takes no touches at all; they fall to the list, where the footer's reach and the dismiss pull are.
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
+#import "Player.h"
 
 static NSString *const kListIdentifier = @"scrolling_npv_collection_view_accessibility_identifier";
 
@@ -55,6 +56,20 @@ static void holdAtTop(UIScrollView *list) {
 - (void)scrollViewDidScroll:(UIScrollView *)list {
     holdAtTop(list);
     %orig;
+}
+
+- (void)scrollViewDidEndDragging:(UIScrollView *)list willDecelerate:(BOOL)decelerate {
+    %orig;
+    if (!decelerate && [list.accessibilityIdentifier isEqualToString:kListIdentifier]) {
+        SGRSchedulePlayerGlassHeal(@"scroll end drag");
+    }
+}
+
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)list {
+    %orig;
+    if ([list.accessibilityIdentifier isEqualToString:kListIdentifier]) {
+        SGRSchedulePlayerGlassHeal(@"scroll end decel");
+    }
 }
 %end
 

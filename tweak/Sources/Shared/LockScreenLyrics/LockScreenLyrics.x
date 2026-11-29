@@ -14,6 +14,7 @@
 #import "Core/SGCore.h"
 #import "LockScreenLyrics.h"
 #import "Shared/Lyrics/Lyrics.h"
+#import "Shared/YouTube/SGYouTube.h"
 #import "Headers/SPTPlayer.h"
 #import "Shared/Haptics/SGHapticRelay.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
@@ -105,7 +106,7 @@ static NSString *lineFor(NSDictionary *info, double elapsed, NSTimeInterval *wai
     }
     SPTPlayerState *state = [(id<SPTPlayer>)SGKaraokePlayer() state];
     // The player's track can lag behind the now playing info; its lyrics would then be another song's.
-    if (![state.track.trackTitle isEqualToString:info[MPMediaItemPropertyTitle]]) return nil;
+    if (![SGYouTubeTransport shared].active && ![state.track.trackTitle isEqualToString:info[MPMediaItemPropertyTitle]]) return nil;
     NSString *trackID = SGKaraokePlayingTrack();
     NSArray<SGKaraokeLine *> *lines = SGKaraokeLinesForTrack(trackID);
     if (!lines) {

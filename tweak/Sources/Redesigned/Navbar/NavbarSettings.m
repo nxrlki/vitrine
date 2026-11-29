@@ -4,6 +4,8 @@
 #import "Navbar.h"
 #import "Redesigned/Kit/SGRAccent.h"
 #import "Shared/Navigation/AddTabSheet.h"
+#import "Shared/Navigation/TabIcons.h"
+#import "Shared/YouTube/SGYouTube.h"
 #import "Redesigned/Kit/SGRTokens.h"
 
 // What "Add a tab" offers: URIs Spotify's own router resolves to a page of its own, each with the
@@ -12,7 +14,7 @@
 // spotify:playlists is the form its collection URI parser lists, next to spotify:playlists:by-you.
 // The picker still asks the dispatcher about each one and leaves out what it has nowhere to send.
 static NSArray<NSDictionary *> *tabPresets(void) {
-    return @[
+    NSMutableArray<NSDictionary *> *list = [@[
         @{SGTabTitle: @"Home", SGTabURI: @"spotify:home", SGTabIcon: @"home"},
         @{SGTabTitle: @"Search", SGTabURI: @"spotify:search", SGTabIcon: @"search"},
         @{SGTabTitle: @"Your Library", SGTabURI: @"spotify:collection", SGTabIcon: @"collection"},
@@ -30,7 +32,11 @@ static NSArray<NSDictionary *> *tabPresets(void) {
         @{SGTabTitle: @"Concerts", SGTabURI: @"spotify:concerts", SGTabIcon: @"events"},
         @{SGTabTitle: @"Queue", SGTabURI: @"spotify:now-playing:queue", SGTabIcon: @"queue"},
         @{SGTabTitle: @"Create", SGTabURI: @"spotify:create-menu", SGTabIcon: @"plus"},
-    ];
+    ] mutableCopy];
+    if (SGEnabled(SGKeyYouTubeEnabled)) {
+        [list addObject:@{SGTabTitle: @"YouTube", SGTabURI: @"spotify:vitrine:youtube", SGTabIcon: @"play.rectangle", SGTabIconSet: SGTabIconSetSymbols}];
+    }
+    return list;
 }
 
 // The list the Navbar page edits: the saved order first, then every tab of Spotify's it does not

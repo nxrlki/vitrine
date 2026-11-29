@@ -254,3 +254,12 @@ void SGRDJPlayerMenuWatch(UIView *button) {
     sg_moreButton = button;
     SGRSystemMenuWatch(button, ^NSArray<UIMenuElement *> *{ return playerItems(); }, ^NSString *{ return @"dj"; });
 }
+
+void SGRPlayerPresentLyricsSourcePanel(UIView *from) {
+    NSString *track = SGKaraokePlayingTrack();
+    if (!track.length || !from) return;
+    SGRLyricsSourcePanel *panel = [SGRLyricsSourcePanel new];
+    panel.track = track;
+    panel.preferredContentSize = CGSizeMake(kSourcePanelWidth, 200);
+    SGPresentPopover(panel, from);
+}

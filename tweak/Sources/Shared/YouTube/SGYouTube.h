@@ -27,6 +27,12 @@ typedef NS_ENUM(NSInteger, SGYouTubeMVAudioMode) {
     SGYouTubeMVAudioVideo = 1, // Mute Spotify output while keeping Spotify's transport synced; play YouTube audio through loudnessDb pre-gain + SGDSPEngine
 };
 
+typedef NS_ENUM(NSInteger, SGYouTubeRepeatMode) {
+    SGYouTubeRepeatOff = 0,
+    SGYouTubeRepeatContext = 1,
+    SGYouTubeRepeatOne = 2,
+};
+
 @interface SGYouTubeCandidate : NSObject
 @property (nonatomic, copy) NSString *videoID;
 @property (nonatomic, copy) NSString *title;
@@ -109,6 +115,10 @@ AVMutableAudioMix *SGYouTubeBuildNormalizedAudioMix(AVAssetTrack *track, double 
 #pragma mark - Track <-> MV Matching
 
 NSString *SGYouTubeCleanQueryTitle(NSString *rawTitle);
+void SGYouTubeParseTitleAndArtist(NSString *rawTitle, NSString *channelName, NSString **outTitle, NSString **outArtist);
+void SGYouTubeFetchBestArtwork(NSString *videoID, NSURL *fallbackURL, void (^done)(UIImage *image));
+void SGYouTubeSetSleepGain(float gain);
+float SGYouTubeSleepGain(void);
 SGYouTubeMatch *SGYouTubeCachedMatch(NSString *trackURI);
 void SGYouTubeMatchTrack(NSString *trackURI, NSString *title, NSString *artist, double durationSeconds,
                          void (^completion)(SGYouTubeMatch *match));
@@ -173,7 +183,10 @@ extern NSNotificationName const SGYouTubeTransportStateDidChangeNotification;
 @property (nonatomic, readonly) double videoAspectRatio;
 @property (nonatomic, copy, readonly) NSArray<SGYouTubeCandidate *> *userQueue;
 @property (nonatomic, copy, readonly) NSArray<SGYouTubeCandidate *> *radioQueue;
+@property (nonatomic, readonly) BOOL shuffleEnabled;
+@property (nonatomic, readonly) SGYouTubeRepeatMode repeatMode;
 @property (nonatomic, readonly) BOOL repeatOne;
+@property (nonatomic, strong, readonly) UIImage *artworkImage;
 @property (nonatomic) BOOL videoSurfaceVisible;
 @property (nonatomic) float playbackRate;
 
@@ -183,7 +196,10 @@ extern NSNotificationName const SGYouTubeTransportStateDidChangeNotification;
 - (void)removeUserQueueItemAtIndex:(NSUInteger)index;
 - (void)clearUserQueue;
 - (void)playFromQueueAtIndex:(NSUInteger)index inRadio:(BOOL)inRadio;
+- (void)toggleShuffle;
+- (void)cycleRepeatMode;
 - (void)toggleRepeatOne;
+- (void)syncSpeedAndPitchFromSettings;
 - (void)togglePlayPause;
 - (void)pause;
 - (void)resume;
@@ -197,6 +213,12 @@ extern NSNotificationName const SGYouTubeTransportStateDidChangeNotification;
 - (double)durationSeconds;
 - (NSString *)audioStatusText;
 @end
+
+#pragma mark - Lyrics & Ecosystem Bridge
+
+BOOL SGYouTubeLyricsIs(NSString *trackID);
+NSString *SGYouTubeLyricsPlayingTrack(void);
+NSDictionary<NSString *, id> *SGYouTubeLyricsInfo(NSString *trackID);
 
 #pragma mark - Mod Settings & UI Bridge
 

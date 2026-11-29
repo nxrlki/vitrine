@@ -1181,3 +1181,161 @@ void SGYouTubeResolve(NSString *videoID,
         tryInnerTubeProfiles(videoID, 0, finish);
     });
 }
+
+#pragma mark - Track Title / Artist Extraction & Clean Artwork
+
+static NSString *cleanChannelArtist(NSString *channel) {
+    if (!channel.length) return @"";
+    NSString *s = [channel stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    for (NSString *suffix in @[@" - Topic", @" Official Channel", @" Official", @"VEVO"]) {
+        NSRange r = [s rangeOfString:suffix options:NSCaseInsensitiveSearch | NSBackwardsSearch];
+        if (r.location != NSNotFound && NSMaxRange(r) == s.length && r.location > 1) {
+            s = [[s substringToIndex:r.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        }
+    }
+    return s;
+}
+
+static NSString *stripBracketNoise(NSString *raw) {
+    if (!raw.length) return @"";
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression regularExpressionWithPattern:
+              @"\\[(?:Official|MV|PV|Music\\s*Video|Official\\s*(?:Music\\s*)?Video|Official\\s*Audio|Lyric(?:s)?(?:\\s*Video)?|4K|HD)[^\\]]*\\]|"
+              @"\\((?:Official|MV|PV|Music\\s*Video|Official\\s*(?:Music\\s*)?Video|Official\\s*Audio|Lyric(?:s)?(?:\\s*Video)?|4K|HD)[^)]*\\)"
+              options:NSRegularExpressionCaseInsensitive error:nil];
+    });
+    NSString *s = [re stringByReplacingMatchesInString:raw options:0 range:NSMakeRange(0, raw.length) withTemplate:@""];
+    return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+void SGYouTubeParseTitleAndArtist(NSString *rawTitle, NSString *channelName, NSString **outTitle, NSString **outArtist) {
+    NSString *raw = [rawTitle stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *fallbackArtist = cleanChannelArtist(channelName);
+    NSString *artist = nil;
+    NSString *title = nil;
+
+    // 1. 【Artist】Title or Artist「Title」 / 『Title』
+    NSRange jpQuoteOpen = [raw rangeOfString:@"「"];
+    NSRange jpQuoteClose = jpQuoteOpen.location != NSNotFound ? [raw rangeOfString:@"」" options:0 range:NSMakeRange(NSMaxRange(jpQuoteOpen), raw.length - NSMaxRange(jpQuoteOpen))] : NSMakeRange(NSNotFound, 0);
+    if (jpQuoteOpen.location == NSNotFound) {
+        jpQuoteOpen = [raw rangeOfString:@"『"];
+        jpQuoteClose = jpQuoteOpen.location != NSNotFound ? [raw rangeOfString:@"』" options:0 range:NSMakeRange(NSMaxRange(jpQuoteOpen), raw.length - NSMaxRange(jpQuoteOpen))] : NSMakeRange(NSNotFound, 0);
+    }
+    NSRange bracketOpen = [raw rangeOfString:@"【"];
+    NSRange bracketClose = bracketOpen.location == 0 ? [raw rangeOfString:@"】"] : NSMakeRange(NSNotFound, 0);
+
+    if (jpQuoteOpen.location != NSNotFound && jpQuoteClose.location != NSNotFound && jpQuoteClose.location > NSMaxRange(jpQuoteOpen)) {
+        title = [raw substringWithRange:NSMakeRange(NSMaxRange(jpQuoteOpen), jpQuoteClose.location - NSMaxRange(jpQuoteOpen))];
+        NSString *prefix = [[raw substringToIndex:jpQuoteOpen.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (prefix.length) {
+            prefix = [prefix stringByReplacingOccurrencesOfString:@"【" withString:@""];
+            prefix = [prefix stringByReplacingOccurrencesOfString:@"】" withString:@""];
+            prefix = [prefix stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (prefix.length) artist = prefix;
+        }
+    } else if (bracketOpen.location == 0 && bracketClose.location != NSNotFound && NSMaxRange(bracketClose) < raw.length) {
+        artist = [[raw substringWithRange:NSMakeRange(1, bracketClose.location - 1)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        title = [[raw substringFromIndex:NSMaxRange(bracketClose)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    }
+
+    // 2. Strip trailing MV/Official tags before checking "Artist - Title"
+    if (!title.length) {
+        NSString *cleaned = stripBracketNoise(raw);
+        for (NSString *sep in @[@" - ", @" – ", @" — ", @" | "]) {
+            NSRange r = [cleaned rangeOfString:sep];
+            if (r.location != NSNotFound && r.location > 0 && NSMaxRange(r) < cleaned.length) {
+                NSString *lhs = [[cleaned substringToIndex:r.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                NSString *rhs = [[cleaned substringFromIndex:NSMaxRange(r)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (lhs.length && rhs.length) {
+                    artist = lhs;
+                    title = rhs;
+                    break;
+                }
+            }
+        }
+        if (!title.length) title = cleaned.length ? cleaned : raw;
+    } else {
+        title = stripBracketNoise(title);
+    }
+
+    title = [title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!artist.length || [artist.lowercaseString hasPrefix:@"official"]) artist = fallbackArtist;
+    if (outTitle) *outTitle = title.length ? title : raw;
+    if (outArtist) *outArtist = artist ?: @"YouTube";
+}
+
+static UIImage *cropBlackBarsIfLetterboxed(UIImage *img) {
+    CGImageRef cg = img.CGImage;
+    if (!cg) return img;
+    size_t w = CGImageGetWidth(cg);
+    size_t h = CGImageGetHeight(cg);
+    if (w < 64 || h < 64) return img;
+    double aspect = (double)w / (double)h;
+    if (aspect > 1.48) return img; // already 16:9 or wider (maxresdefault)
+
+    // 4:3 hqdefault/sddefault carries 12.5% black bars top & bottom for 16:9 videos.
+    size_t cropH = (size_t)llround((double)w * 9.0 / 16.0);
+    if (cropH >= h || cropH < 32) return img;
+    size_t y = (h - cropH) / 2;
+
+    // Sample top-middle pixel to verify bar is dark before cropping.
+    uint8_t px[4] = {0};
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    BOOL darkBar = YES;
+    if (ctx) {
+        CGContextDrawImage(ctx, CGRectMake(-(CGFloat)(w / 2), -(CGFloat)(h - 4), (CGFloat)w, (CGFloat)h), cg);
+        CGContextRelease(ctx);
+        darkBar = (px[0] < 24 && px[1] < 24 && px[2] < 24);
+    }
+    if (!darkBar) return img;
+
+    CGImageRef cropped = CGImageCreateWithImageInRect(cg, CGRectMake(0, y, w, cropH));
+    if (!cropped) return img;
+    UIImage *out = [UIImage imageWithCGImage:cropped scale:img.scale orientation:img.imageOrientation];
+    CGImageRelease(cropped);
+    return out ?: img;
+}
+
+void SGYouTubeFetchBestArtwork(NSString *videoID, NSURL *fallbackURL, void (^done)(UIImage *image)) {
+    if (!done) return;
+    if (!videoID.length && !fallbackURL) {
+        dispatch_async(dispatch_get_main_queue(), ^{ done(nil); });
+        return;
+    }
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    if (videoID.length == 11) {
+        [urls addObject:[NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/maxresdefault.jpg", videoID]]];
+        [urls addObject:[NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/sddefault.jpg", videoID]]];
+    }
+    if (fallbackURL && ![urls containsObject:fallbackURL]) [urls addObject:fallbackURL];
+
+    __block void (^tryIndex)(NSUInteger) = nil;
+    __block __weak void (^weakTry)(NSUInteger) = nil;
+    void (^step)(NSUInteger) = ^(NSUInteger idx) {
+        if (idx >= urls.count) {
+            dispatch_async(dispatch_get_main_queue(), ^{ done(nil); });
+            return;
+        }
+        sendRequest([NSURLRequest requestWithURL:urls[idx]], ^(NSData *data, NSHTTPURLResponse *resp, NSError *err) {
+            if (!err && resp.statusCode < 400 && data.length > 1000) {
+                UIImage *img = [UIImage imageWithData:data];
+                if (img && img.size.width > 120 && img.size.height > 90) {
+                    UIImage *clean = cropBlackBarsIfLetterboxed(img);
+                    dispatch_async(dispatch_get_main_queue(), ^{ done(clean); });
+                    tryIndex = nil;
+                    return;
+                }
+            }
+            void (^next)(NSUInteger) = weakTry;
+            if (next) next(idx + 1);
+            else dispatch_async(dispatch_get_main_queue(), ^{ done(nil); });
+        });
+    };
+    tryIndex = [step copy];
+    weakTry = tryIndex;
+    tryIndex(0);
+}

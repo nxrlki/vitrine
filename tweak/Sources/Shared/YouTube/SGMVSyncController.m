@@ -14,6 +14,23 @@ NSNotificationName const SGMVMatchDidUpdateNotification = @"spotifyglass.mv.matc
 
 #pragma mark - MTAudioProcessingTap for Normalized YouTube Audio + SGDSPEngine
 
+static atomic_uint sg_sleepGainBits = 0x3f800000u; // 1.0f
+static float sg_smoothedSleepGain = 1.0f;
+
+void SGYouTubeSetSleepGain(float gain) {
+    float clamped = fmaxf(0.0f, fminf(1.0f, gain));
+    uint32_t bits;
+    memcpy(&bits, &clamped, sizeof bits);
+    atomic_store_explicit(&sg_sleepGainBits, bits, memory_order_release);
+}
+
+float SGYouTubeSleepGain(void) {
+    uint32_t bits = atomic_load_explicit(&sg_sleepGainBits, memory_order_acquire);
+    float val;
+    memcpy(&val, &bits, sizeof val);
+    return val;
+}
+
 typedef struct {
     double loudnessDB;
     double sampleRate;
@@ -50,9 +67,14 @@ static void ytTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrames, 
     SGYTAudioTapContext *ctx = MTAudioProcessingTapGetStorage(tap);
     UInt32 frames = (UInt32)*numberFramesOut;
     // Normalize down to Spotify's ~-14 LUFS headroom so Audio Effects never slam into the -0.1 dBFS limiter.
-    float preGain = (!ctx || isnan(ctx->loudnessDB))
+    float normGain = (!ctx || isnan(ctx->loudnessDB))
         ? 0.59566f // -4.5 dB safe fallback when extractor didn't provide loudnessDb
         : powf(10.0f, -fmaxf(0.0f, fminf(18.0f, (float)ctx->loudnessDB)) / 20.0f);
+    float targetSleep = SGYouTubeSleepGain();
+    float step = 0.02f;
+    float sleepNow = sg_smoothedSleepGain + fmaxf(-step, fminf(targetSleep - sg_smoothedSleepGain, step));
+    sg_smoothedSleepGain = sleepNow;
+    float preGain = normGain * sleepNow;
     double rate = ctx && ctx->sampleRate > 0 ? ctx->sampleRate : 44100.0;
 
     if (bufferListInOut->mNumberBuffers >= 2 && bufferListInOut->mBuffers[0].mData && bufferListInOut->mBuffers[1].mData) {

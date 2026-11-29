@@ -13,6 +13,7 @@
 #import "Shared/LyricsSources/LyricsSources.h"
 #import "Shared/Sing/Sing.h"
 #import "Shared/Player/PlayerState.h"
+#import "Shared/YouTube/SGYouTube.h"
 #import "Headers/SPTPlayer.h"
 #import <mach-o/dyld.h>
 #import <objc/runtime.h>
@@ -129,7 +130,7 @@ static void keep(NSString *track, NSArray<SGKaraokeLine *> *lines) {
     if (sg_lyrics.count >= kKeptTracks && !sg_lyrics[track]) {
         NSMutableSet<NSString *> *spared = [sg_asking mutableCopy];
         SPTPlayerState *state = playerState();
-        NSString *playing = idOf(state.track), *next = idOf(upNextIn(state));
+        NSString *playing = SGKaraokePlayingTrack() ?: idOf(state.track), *next = idOf(upNextIn(state));
         if (playing) [spared addObject:playing];
         if (next) [spared addObject:next];
         for (NSString *kept in sg_lyrics.allKeys) {
@@ -321,7 +322,7 @@ static const NSUInteger kLocalTries = 4;
 // lyrics, the lock screen and the Live Activity would have nothing to show. Answers NO, asking nothing,
 // when the file has no title and artist to search with.
 static BOOL askLrcLib(NSString *trackID, void (^done)(SGLyricsResult *lyrics)) {
-    NSDictionary *info = SGLocalFileInfo(trackID);
+    NSDictionary *info = SGLocalFileInfo(trackID) ?: SGYouTubeLyricsInfo(trackID);
     SGLyricsProvider *lrclib = SGLyricsProviderFor(@"lrclib");
     if (!lrclib.ask || ![info[@"title"] length] || ![info[@"artist"] length]) return NO;
     SGLyricsQuery *query = [SGLyricsQuery new];
@@ -330,7 +331,7 @@ static BOOL askLrcLib(NSString *trackID, void (^done)(SGLyricsResult *lyrics)) {
     query.artist = info[@"artist"];
     query.album = info[@"album"];
     query.seconds = [info[@"seconds"] integerValue];
-    SGLog(@"karaoke: no source is on, asking LRCLIB for the local file \"%@\" by \"%@\"", query.title, query.artist);
+    SGLog(@"karaoke: no source is on, asking LRCLIB for \"%@\" by \"%@\"", query.title, query.artist);
     lrclib.ask(query, ^(SGLyricsResult *lyrics) {
         if (lyrics.karaokeLines && !lyrics.provider) lyrics.provider = lrclib.name;
         done(lyrics);
@@ -341,16 +342,18 @@ static BOOL askLrcLib(NSString *trackID, void (^done)(SGLyricsResult *lyrics)) {
 // Main queue only.
 void SGKaraokeRequestLyrics(NSString *trackID) {
     if (!trackID || sg_lyrics[trackID] || [sg_requested containsObject:trackID]) return;
-    // spclient has nothing for a local file, which only the sources can name. A file of the user's own,
-    // linked to it or matching its names, comes before every source.
+    // spclient has nothing for a local file or a YouTube track, which only the sources can name.
+    // A file of the user's own, linked to a local file or matching its names, comes before every source.
     BOOL local = SGLocalFileIs(trackID);
+    BOOL yt = SGYouTubeLyricsIs(trackID);
+    BOOL external = local || yt;
     SGLyricsResult *imported = local ? SGImportedLRCFor(trackID, nil, nil) : nil;
     if (imported) {
         keep(trackID, imported.karaokeLines);
         SGLyricsSetCredit(trackID, imported.provider);
         return;
     }
-    if (!sg_ownSources && !local) {
+    if (!sg_ownSources && !external) {
         requestFromSpotify(trackID);
         return;
     }
@@ -364,9 +367,9 @@ void SGKaraokeRequestLyrics(NSString *trackID) {
             [sg_losses removeObjectForKey:trackID];
             keep(trackID, lyrics.karaokeLines);   // on the main queue, where the sources answer
             SGLyricsSetCredit(trackID, lyrics.provider);
-            // Plain text is shown while Spotify is asked whether it has the song timed; it has no local file.
-            if (local || SGKaraokeLinesTiming(lyrics.karaokeLines) != SGKaraokeTimingNone) return;
-        } else if (local) {
+            // Plain text is shown while Spotify is asked whether it has the song timed; external tracks have no Spotify body.
+            if (external || SGKaraokeLinesTiming(lyrics.karaokeLines) != SGKaraokeTimingNone) return;
+        } else if (external) {
             // Asked again after a pause; a miss the sources keep answers at once then. An instrumental, or
             // a file out of tries, is left asked for: the readers ask on every tick, and an edit of its
             // names gives it a new key.
@@ -399,10 +402,13 @@ static SPTPlayerState *playerState(void) {
 }
 
 NSString *SGKaraokePlayingTrack(void) {
+    if ([SGYouTubeTransport shared].active) return SGYouTubeLyricsPlayingTrack();
     return idOf(playerState().track);
 }
 
 NSInteger SGKaraokePositionMs(void) {
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    if (xt.active) return (NSInteger)llround([xt currentTimeSeconds] * 1000.0);
     SPTPlayerState *state = playerState();
     if (!state) return -1;
     return (NSInteger)((state.isPaused ? state.positionAsOfTimestamp : state.position) * 1000);
@@ -413,6 +419,11 @@ NSInteger SGKaraokeDelayMs(void) {
 }
 
 void SGKaraokeSeek(NSInteger ms) {
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    if (xt.active) {
+        [xt seekToSeconds:(double)ms / 1000.0];
+        return;
+    }
     id player = sg_player;
     if (![player respondsToSelector:@selector(seekTo:)]) {
         SGLog(@"seek: to %ld ms, but no player to seek", (long)ms);

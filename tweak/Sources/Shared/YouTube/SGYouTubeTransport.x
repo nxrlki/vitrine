@@ -6,7 +6,9 @@
 #import "Core/SGCore.h"
 #import "Headers/SPTPlayer.h"
 #import "Shared/AudioEffects/AudioEffects.h"
+#import "Shared/Lyrics/Lyrics.h"
 #import "Shared/Player/PlayerState.h"
+#import "Shared/Player/SpeedPitch.h"
 #import "SGYouTube.h"
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
@@ -33,7 +35,9 @@ static void notifyExternalStateChanged(void) {
 @property (nonatomic, readwrite) double videoAspectRatio;
 @property (nonatomic, copy, readwrite) NSArray<SGYouTubeCandidate *> *userQueue;
 @property (nonatomic, copy, readwrite) NSArray<SGYouTubeCandidate *> *radioQueue;
-@property (nonatomic, readwrite) BOOL repeatOne;
+@property (nonatomic, readwrite) BOOL shuffleEnabled;
+@property (nonatomic, readwrite) SGYouTubeRepeatMode repeatMode;
+@property (nonatomic, strong, readwrite) UIImage *artworkImage;
 
 - (void)playInternalCandidate:(SGYouTubeCandidate *)candidate isRetry:(BOOL)isRetry recordHistory:(BOOL)recordHistory;
 - (void)seekVideoToSeconds:(double)rawTarget accurate:(BOOL)accurate;
@@ -68,6 +72,7 @@ static void notifyExternalStateChanged(void) {
 
     UIImage *_artworkImage;
     NSString *_artworkVideoID;
+    BOOL _syncingSpeed;
 
     id _cmdPlay;
     id _cmdPause;
@@ -101,6 +106,9 @@ static void notifyExternalStateChanged(void) {
     }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self willEnterForeground]; });
+    }];
+    [NSNotificationCenter.defaultCenter addObserverForName:SGPlayerSpeedPitchDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self syncSpeedAndPitchFromSettings]; });
     }];
     return self;
 }
@@ -155,6 +163,9 @@ static void notifyExternalStateChanged(void) {
     self.lastError = nil;
     self.currentTrack = candidate;
     self.resolved = nil;
+    if (SGPlayerSpeed() > 0.45 && fabs(SGPlayerSpeed() - 1.0) > 0.01) {
+        _playbackRate = (float)SGPlayerSpeed();
+    }
     _wantPlaying = YES;
     [_playedIDs addObject:candidate.videoID];
     if (_playedIDs.count > 120) [_playedIDs removeAllObjects];
@@ -163,6 +174,11 @@ static void notifyExternalStateChanged(void) {
     [self loadArtworkForCandidate:candidate];
     [self publishNowPlayingInfo];
     [self postStateChanged];
+
+    NSString *lyricsTrackID = [@"yt:" stringByAppendingString:candidate.videoID];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SGKaraokeRequestLyrics(lyricsTrackID);
+    });
 
     if (recordHistory && SGFlag(SGKeyYouTubeAutoplay, YES)) {
         [self refreshRadioFromSeed:candidate.videoID resetExisting:(_rQueue.count < 3)];
@@ -198,24 +214,20 @@ static void notifyExternalStateChanged(void) {
 }
 
 - (void)loadArtworkForCandidate:(SGYouTubeCandidate *)candidate {
-    if (!candidate.thumbnailURL || !candidate.videoID.length) return;
-    if ([_artworkVideoID isEqualToString:candidate.videoID] && _artworkImage) return;
-    _artworkImage = nil;
-    _artworkVideoID = candidate.videoID;
-    NSString *vid = candidate.videoID;
+    if (!candidate.videoID.length && !candidate.thumbnailURL) return;
+    if ([_artworkVideoID isEqualToString:candidate.videoID] && self.artworkImage) return;
+    self.artworkImage = nil;
+    _artworkVideoID = [candidate.videoID copy];
+    NSString *vid = [candidate.videoID copy];
     __weak SGYouTubeTransport *weakSelf = self;
-    [[NSURLSession.sharedSession dataTaskWithURL:candidate.thumbnailURL completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if (!data.length) return;
-        UIImage *img = [UIImage imageWithData:data];
-        if (!img) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            SGYouTubeTransport *strong = weakSelf;
-            if (!strong || !strong.active || ![strong.currentTrack.videoID isEqualToString:vid]) return;
-            strong->_artworkImage = img;
-            strong->_artworkVideoID = vid;
-            [strong publishNowPlayingInfo];
-        });
-    }] resume];
+    SGYouTubeFetchBestArtwork(vid, candidate.thumbnailURL, ^(UIImage *img) {
+        SGYouTubeTransport *strong = weakSelf;
+        if (!strong || !strong.active || ![strong.currentTrack.videoID isEqualToString:vid] || !img) return;
+        strong.artworkImage = img;
+        strong->_artworkVideoID = vid;
+        [strong publishNowPlayingInfo];
+        [strong postStateChanged];
+    });
 }
 
 #pragma mark - Audio + Video Player Configuration
@@ -267,6 +279,9 @@ static void notifyExternalStateChanged(void) {
 
     AVPlayerItem *aItem = [AVPlayerItem playerItemWithAsset:aAsset];
     aItem.preferredForwardBufferDuration = 8.0;
+    aItem.audioTimePitchAlgorithm = SGPlayerPitchFollowsSpeed()
+        ? AVAudioTimePitchAlgorithmVarispeed
+        : AVAudioTimePitchAlgorithmTimeDomain;
     _observedAudioItem = aItem;
     [aItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:nil];
 
@@ -499,10 +514,57 @@ static void notifyExternalStateChanged(void) {
     }
 }
 
+- (BOOL)repeatOne {
+    return self.repeatMode == SGYouTubeRepeatOne;
+}
+
+- (void)shuffleMutableArray:(NSMutableArray *)arr {
+    for (NSUInteger i = arr.count; i > 1; i--) {
+        NSUInteger j = arc4random_uniform((uint32_t)i);
+        if (j != i - 1) [arr exchangeObjectAtIndex:i - 1 withObjectAtIndex:j];
+    }
+}
+
+- (void)toggleShuffle {
+    _shuffleEnabled = !_shuffleEnabled;
+    if (_shuffleEnabled) {
+        [self shuffleMutableArray:_uQueue];
+        [self shuffleMutableArray:_rQueue];
+    }
+    [self postStateChanged];
+}
+
+- (void)cycleRepeatMode {
+    switch (_repeatMode) {
+        case SGYouTubeRepeatOff:
+            _repeatMode = SGYouTubeRepeatContext;
+            break;
+        case SGYouTubeRepeatContext:
+            _repeatMode = SGYouTubeRepeatOne;
+            break;
+        case SGYouTubeRepeatOne:
+        default:
+            _repeatMode = SGYouTubeRepeatOff;
+            break;
+    }
+    [self postStateChanged];
+}
+
 - (void)handleTrackEnded {
-    if (_repeatOne) {
+    if (self.repeatMode == SGYouTubeRepeatOne) {
         [self seekToSeconds:0];
         [self resume];
+        return;
+    }
+    if (self.repeatMode == SGYouTubeRepeatContext && _uQueue.count == 0 && _rQueue.count == 0 &&
+        !SGFlag(SGKeyYouTubeAutoplay, YES) && _history.count > 0) {
+        SGYouTubeCandidate *first = _history.firstObject;
+        if (_history.count > 1) {
+            [_uQueue addObjectsFromArray:[_history subarrayWithRange:NSMakeRange(1, _history.count - 1)]];
+        }
+        if (_currentTrack) [_uQueue addObject:_currentTrack];
+        [_history removeAllObjects];
+        [self playInternalCandidate:first isRetry:NO recordHistory:NO];
         return;
     }
     [self skipNext];
@@ -584,9 +646,43 @@ static void notifyExternalStateChanged(void) {
     return 0;
 }
 
+- (void)syncSpeedAndPitchFromSettings {
+    if (_syncingSpeed) return;
+    _syncingSpeed = YES;
+    double sp = SGPlayerSpeed();
+    float clamped = (sp >= 0.49 && sp <= 2.01) ? (float)sp : 1.0f;
+    BOOL changedRate = fabsf(_playbackRate - clamped) > 0.005f;
+    _playbackRate = clamped;
+    AVPlayerItem *item = _audioPlayer.currentItem;
+    if (item) {
+        NSString *algo = SGPlayerPitchFollowsSpeed() ? AVAudioTimePitchAlgorithmVarispeed : AVAudioTimePitchAlgorithmTimeDomain;
+        if (![item.audioTimePitchAlgorithm isEqualToString:algo]) {
+            item.audioTimePitchAlgorithm = algo;
+        }
+    }
+    if (_active && _wantPlaying && _audioPlayer && _audioPlayer.currentItem.status == AVPlayerItemStatusReadyToPlay) {
+        _audioPlayer.rate = clamped;
+        if (_videoSurfaceVisible && !_inBackground && _videoPlayer.currentItem.status == AVPlayerItemStatusReadyToPlay) {
+            _videoPlayer.rate = clamped;
+        }
+    }
+    _syncingSpeed = NO;
+    if (changedRate) {
+        [self publishNowPlayingInfo];
+        [self postStateChanged];
+    }
+}
+
 - (void)setPlaybackRate:(float)playbackRate {
     float clamped = fmaxf(0.5f, fminf(2.0f, playbackRate));
     _playbackRate = clamped;
+    AVPlayerItem *item = _audioPlayer.currentItem;
+    if (item) {
+        NSString *algo = SGPlayerPitchFollowsSpeed() ? AVAudioTimePitchAlgorithmVarispeed : AVAudioTimePitchAlgorithmTimeDomain;
+        if (![item.audioTimePitchAlgorithm isEqualToString:algo]) {
+            item.audioTimePitchAlgorithm = algo;
+        }
+    }
     if (_active && _wantPlaying && _audioPlayer) {
         _audioPlayer.rate = clamped;
         if (_videoSurfaceVisible && !_inBackground && _videoPlayer.currentItem.status == AVPlayerItemStatusReadyToPlay) {
@@ -598,7 +694,7 @@ static void notifyExternalStateChanged(void) {
 }
 
 - (void)toggleRepeatOne {
-    self.repeatOne = !self.repeatOne;
+    self.repeatMode = (self.repeatMode == SGYouTubeRepeatOne) ? SGYouTubeRepeatOff : SGYouTubeRepeatOne;
     [self postStateChanged];
 }
 
@@ -860,8 +956,12 @@ static void notifyExternalStateChanged(void) {
     if (!_active || !_currentTrack) return;
     NSMutableDictionary *info = [NSMutableDictionary dictionary];
     info[@"_sgYTOwned"] = @YES;
-    info[MPMediaItemPropertyTitle] = _currentTrack.title ?: (_resolved.title ?: @"YouTube");
-    info[MPMediaItemPropertyArtist] = _currentTrack.channelName ?: (_resolved.channelName ?: @"YouTube");
+    NSString *cleanTitle = nil, *cleanArtist = nil;
+    SGYouTubeParseTitleAndArtist(_currentTrack.title ?: (_resolved.title ?: @"YouTube"),
+                                 _currentTrack.channelName ?: (_resolved.channelName ?: @"YouTube"),
+                                 &cleanTitle, &cleanArtist);
+    info[MPMediaItemPropertyTitle] = cleanTitle;
+    info[MPMediaItemPropertyArtist] = cleanArtist;
     double dur = [self durationSeconds];
     if (dur > 0) info[MPMediaItemPropertyPlaybackDuration] = @(dur);
     info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @([self currentTimeSeconds]);
@@ -928,6 +1028,51 @@ static void notifyExternalStateChanged(void) {
 }
 
 @end
+
+#pragma mark - Shared Lyrics Bridge for YouTube Tracks
+
+BOOL SGYouTubeLyricsIs(NSString *trackID) {
+    return [trackID isKindOfClass:NSString.class] && [trackID hasPrefix:@"yt:"];
+}
+
+NSString *SGYouTubeLyricsPlayingTrack(void) {
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    if (!xt.active || !xt.currentTrack.videoID.length) return nil;
+    return [@"yt:" stringByAppendingString:xt.currentTrack.videoID];
+}
+
+NSDictionary<NSString *, id> *SGYouTubeLyricsInfo(NSString *trackID) {
+    if (!SGYouTubeLyricsIs(trackID)) return nil;
+    NSString *vid = [trackID substringFromIndex:3];
+    if (!vid.length) return nil;
+
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    SGYouTubeCandidate *match = nil;
+    if ([xt.currentTrack.videoID isEqualToString:vid]) {
+        match = xt.currentTrack;
+    } else {
+        for (SGYouTubeCandidate *c in xt.userQueue) {
+            if ([c.videoID isEqualToString:vid]) { match = c; break; }
+        }
+        if (!match) {
+            for (SGYouTubeCandidate *c in xt.radioQueue) {
+                if ([c.videoID isEqualToString:vid]) { match = c; break; }
+            }
+        }
+    }
+    if (!match) return nil;
+
+    NSString *parsedTitle = nil;
+    NSString *parsedArtist = nil;
+    SGYouTubeParseTitleAndArtist(match.title ?: @"", match.channelName ?: @"", &parsedTitle, &parsedArtist);
+    double dur = match.durationSeconds > 0 ? match.durationSeconds : ([xt.currentTrack.videoID isEqualToString:vid] ? [xt durationSeconds] : 0);
+    return @{
+        @"title": parsedTitle ?: (match.title ?: vid),
+        @"artist": parsedArtist ?: (match.channelName ?: @""),
+        @"album": @"",
+        @"seconds": @((NSInteger)llround(dur)),
+    };
+}
 
 #pragma mark - Lock Screen & Player Hijack Prevention While Active
 

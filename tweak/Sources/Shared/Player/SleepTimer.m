@@ -12,6 +12,7 @@
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/SpeedPitch.h"
 #import "Shared/Player/SleepTimer.h"
+#import "Shared/YouTube/SGYouTube.h"
 
 static const NSTimeInterval kCheckEvery = 0.25;
 // The end of track and end of album timers pause this close to the end, so the next track never starts.
@@ -115,6 +116,17 @@ static void stopChecking(void) {
 // Seconds until the pause, or -1 when it is not in sight yet (a track whose length is not known, or the
 // album still has tracks to go); 0 to pause now.
 static NSTimeInterval secondsLeft(SPTPlayerState *state) {
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    if (xt.active) {
+        NSString *vid = [@"yt:" stringByAppendingString:xt.currentTrack.videoID ?: @""];
+        if (sg_mode == SGSleepTimerAtTime) return MAX(0, sg_end.timeIntervalSinceNow);
+        if (sg_mode == SGSleepTimerEndOfTrack || sg_mode == SGSleepTimerEndOfAlbum) {
+            if (![vid isEqualToString:sg_track]) return 0;
+            double dur = [xt durationSeconds], pos = [xt currentTimeSeconds];
+            return dur > 0 ? MAX(0, dur - pos) : -1;
+        }
+        return -1;
+    }
     NSString *track = SGURIString(state.track.URI);
     switch (sg_mode) {
         case SGSleepTimerAtTime:
@@ -134,6 +146,8 @@ static NSTimeInterval secondsLeft(SPTPlayerState *state) {
 
 static void check(void) {
     if (sg_mode == SGSleepTimerOff) return;
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    BOOL ytActive = xt.active;
     id<SPTPlayer> player = SGKaraokePlayer();
     SPTPlayerState *state = player.state;
     NSTimeInterval left = secondsLeft(state);
@@ -141,7 +155,7 @@ static void check(void) {
     if (!up) {
         NSTimeInterval fade = SGSleepTimerFade();
         // At the end of a track shorter than the fade, the fade starts with the track.
-        double duration = [state respondsToSelector:@selector(duration)] ? state.duration : 0;
+        double duration = ytActive ? [xt durationSeconds] : ([state respondsToSelector:@selector(duration)] ? state.duration : 0);
         if (sg_mode != SGSleepTimerAtTime && duration > 0) fade = MIN(fade, duration);
         float gain = left >= 0 ? SGSleepTimerGain(left, fade) : 1;
         if (gain < 1 && !sg_fading) {
@@ -150,15 +164,24 @@ static void check(void) {
                   duration, (long)SGKaraokePositionMs());
         }
         SGPlayerSetGain(gain);
+        SGYouTubeSetSleepGain(gain);
         return;
     }
     SGSleepTimerMode mode = sg_mode;
     stopChecking();
-    if (!state.isPaused) [player pause:nil];
-    SGLog(@"sleep timer: up (mode %ld), %@%@", (long)mode, state.isPaused ? @"already paused" : @"paused",
+    BOOL alreadyPaused = ytActive ? [xt isPaused] : state.isPaused;
+    if (ytActive) {
+        if (!alreadyPaused) [xt pause];
+    } else if (!alreadyPaused) {
+        [player pause:nil];
+    }
+    SGLog(@"sleep timer: up (mode %ld), %@%@", (long)mode, alreadyPaused ? @"already paused" : @"paused",
           SGSleepTimerFade() > 0 ? @"" : @", no fade (Off)");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kRestoreAfter * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (sg_mode == SGSleepTimerOff) SGPlayerSetGain(1);
+        if (sg_mode == SGSleepTimerOff) {
+            SGPlayerSetGain(1);
+            SGYouTubeSetSleepGain(1);
+        }
     });
 }
 
@@ -183,13 +206,15 @@ void SGSetSleepTimer(SGSleepTimerMode mode, NSTimeInterval seconds) {
     stopChecking();
     if (mode == SGSleepTimerOff || (mode == SGSleepTimerAtTime && seconds <= 0)) {
         SGPlayerSetGain(1);
+        SGYouTubeSetSleepGain(1);
         return;
     }
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
     SPTPlayerState *state = [(id<SPTPlayer>)SGKaraokePlayer() state];
     sg_mode = mode;
     if (mode == SGSleepTimerAtTime) sg_end = [NSDate dateWithTimeIntervalSinceNow:seconds];
-    sg_track = SGURIString(state.track.URI);
-    sg_context = SGURIString(state.contextURI);
+    sg_track = xt.active && xt.currentTrack.videoID.length ? [@"yt:" stringByAppendingString:xt.currentTrack.videoID] : SGURIString(state.track.URI);
+    sg_context = xt.active ? @"yt:radio" : SGURIString(state.contextURI);
     if (mode == SGSleepTimerEndOfAlbum) logQueue(state);
     SGLog(@"sleep timer: set (mode %ld, %.0f s), fade %.0f s", (long)mode, seconds, SGSleepTimerFade());
     sg_timer = [NSTimer timerWithTimeInterval:kCheckEvery repeats:YES block:^(NSTimer *timer) { check(); }];

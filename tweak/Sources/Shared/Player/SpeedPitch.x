@@ -69,6 +69,9 @@
 #import "SpeedPitch.h"
 #import "SGTimePitch.h"
 #import "Shared/Lossless/SGAnchor.h"
+#import "Shared/YouTube/SGYouTube.h"
+
+NSNotificationName const SGPlayerSpeedPitchDidChangeNotification = @"spotifyglass.player.speedPitchDidChange";
 
 // The unit stays in this long after speed and pitch both came back to normal.
 static const double kOffAfter = 1.5;
@@ -1020,7 +1023,7 @@ double SGPlayerSpeed(void) {
 }
 
 BOOL SGPlayerSpeedAllowed(void) {
-    return tapped();
+    return tapped() || [SGYouTubeTransport shared].active;
 }
 
 // The position Spotify counted in the last -position on this thread, before the own clock and before Sing's lead.
@@ -1100,23 +1103,27 @@ static void handBack(void) {
 }
 
 void SGSetPlayerSpeed(double speed) {
-    if (!tapped()) return;
-    // Spotify's clock is right until the speed leaves 1x, so it is read before, as Spotify counts it: Sing's
-    // -position, outside this file's, takes its lead off what this one returns.
-    SPTPlayerState *state = SGPlayerState();
-    sg_spotifyPosition = -1;
-    [state position];
-    double position = sg_spotifyPosition, lead = leadOfState(state), held = heldLeadNow();
-    os_unfair_lock_lock(&sg_clockLock);
-    if (!sg_clock.on && !sg_clock.armed && speed != 1 && state && position >= 0) {
-        sg_clock = (typeof(sg_clock)){.on = YES, .position = position - lead, .played = playedSeconds(), .lead = held};
-        sg_clockTrack = trackOf(state);
+    BOOL ytActive = [SGYouTubeTransport shared].active;
+    if (!tapped() && !ytActive) return;
+    if (tapped()) {
+        // Spotify's clock is right until the speed leaves 1x, so it is read before, as Spotify counts it: Sing's
+        // -position, outside this file's, takes its lead off what this one returns.
+        SPTPlayerState *state = SGPlayerState();
+        sg_spotifyPosition = -1;
+        [state position];
+        double position = sg_spotifyPosition, lead = leadOfState(state), held = heldLeadNow();
+        os_unfair_lock_lock(&sg_clockLock);
+        if (!sg_clock.on && !sg_clock.armed && speed != 1 && state && position >= 0) {
+            sg_clock = (typeof(sg_clock)){.on = YES, .position = position - lead, .played = playedSeconds(), .lead = held};
+            sg_clockTrack = trackOf(state);
+        }
+        if ((float)speed != sg_speed) sg_speedChangedAt = CFAbsoluteTimeGetCurrent();
+        os_unfair_lock_unlock(&sg_clockLock);
     }
-    if ((float)speed != sg_speed) sg_speedChangedAt = CFAbsoluteTimeGetCurrent();
-    os_unfair_lock_unlock(&sg_clockLock);
     sg_speed = (float)speed;
     storeFloat(&sg_speedBits, sg_speed);
-    apply();
+    if (tapped()) apply();
+    [NSNotificationCenter.defaultCenter postNotificationName:SGPlayerSpeedPitchDidChangeNotification object:nil];
 }
 
 float SGPlayerPitch(void) {
@@ -1127,6 +1134,7 @@ void SGSetPlayerPitch(float semitones) {
     if (!sg_reachable && !tapped()) return;
     sg_semitones = semitones;
     apply();
+    [NSNotificationCenter.defaultCenter postNotificationName:SGPlayerSpeedPitchDidChangeNotification object:nil];
 }
 
 BOOL SGPlayerPitchFollowsSpeed(void) {
@@ -1138,6 +1146,7 @@ void SGSetPlayerPitchFollowsSpeed(BOOL follows) {
     SGTimePitch *unit = atomic_load(&sg_pull);
     if (unit) SGTimePitchSetFollows(unit, follows);
     apply();
+    [NSNotificationCenter.defaultCenter postNotificationName:SGPlayerSpeedPitchDidChangeNotification object:nil];
 }
 
 BOOL SGPlayerPitchAvailable(void) {

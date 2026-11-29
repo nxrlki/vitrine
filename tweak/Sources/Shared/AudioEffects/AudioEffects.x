@@ -29,6 +29,7 @@
 #import <os/lock.h>
 #import <stdatomic.h>
 #import "Core/SGCore.h"
+#import "Shared/Haptics/Haptics.h"
 #import "Shared/Player/SpeedPitch.h"
 #import "AudioEffects.h"
 #import "AudioEffectsApply.h"
@@ -667,6 +668,7 @@ void SGDSPPrepareExternal(double sampleRate) {
 
 void SGDSPSetExternalActive(BOOL active) {
     atomic_store_explicit(&sg_extActive, active ? true : false, memory_order_release);
+    SGMusicHapticsSetExternalActive(active);
     if (active) {
         SGDSPEngine *ext = atomic_load_explicit(&sg_extEngine, memory_order_acquire);
         if (ext) SGDSPEngineRestart(ext);
@@ -682,15 +684,16 @@ void SGDSPProcessExternal(float *left, float *right, uint32_t frames, double sam
         }
     }
     SGAudioOutputReader reader = atomic_load_explicit(&sg_reader, memory_order_acquire);
-    if (reader) {
-        for (uint32_t done = 0; done < frames;) {
-            uint32_t count = MIN(frames - done, (uint32_t)kScratchFrames);
-            for (uint32_t i = 0; i < count; i++) {
-                sg_extMono[i] = 0.5f * (left[done + i] + right[done + i]);
-            }
-            reader(sg_extMono, count, sampleRate);
-            done += count;
+    SGAudioOutputReader secondary = atomic_load_explicit(&sg_secondaryReader, memory_order_acquire);
+    for (uint32_t done = 0; done < frames;) {
+        uint32_t count = MIN(frames - done, (uint32_t)kScratchFrames);
+        for (uint32_t i = 0; i < count; i++) {
+            sg_extMono[i] = 0.5f * (left[done + i] + right[done + i]);
         }
+        if (reader) reader(sg_extMono, count, sampleRate);
+        if (secondary) secondary(sg_extMono, count, sampleRate);
+        SGMusicHapticsFeedExternal(sg_extMono, count, sampleRate);
+        done += count;
     }
 }
 

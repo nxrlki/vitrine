@@ -19,6 +19,9 @@ typedef NS_ENUM(NSInteger, SGLinkRoute) {
 // the fallback resolver's URI; nil otherwise.
 SGLinkRoute SGSpotifyURIRoute(NSURL *uri, NSString **via);
 
+// Registers a handler for internal Vitrine URIs (e.g. spotify:vitrine:youtube).
+void SGRegisterVitrineURIHandler(BOOL (^handler)(NSURL *uri));
+
 // What someone typed or pasted as a link, as a spotify: URI: surrounding blanks trimmed, and a share
 // link (https://open.spotify.com/[intl-xx/]playlist/<id>?si=…) turned into spotify:playlist:<id>.
 // nil when there is nothing a URI can be made of.

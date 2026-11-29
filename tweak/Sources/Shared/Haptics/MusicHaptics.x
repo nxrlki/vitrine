@@ -70,7 +70,7 @@ enum { kRingSize = 1024, kMonoFrames = 4096 };
 
 #pragma mark - shared between the threads
 
-static atomic_bool sg_active, sg_systemCovers, sg_listening, sg_relay;
+static atomic_bool sg_active, sg_systemCovers, sg_listening, sg_relay, sg_externalFeeding;
 static atomic_uint sg_generation;
 static atomic_uint_fast64_t sg_latencyBits;
 static atomic_uint sg_lastFrames;
@@ -131,6 +131,7 @@ static inline float sampleAt(const void *data, UInt32 index, UInt32 bytes, BOOL 
 static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timestamp, UInt32 bus,
                          UInt32 frames, AudioBufferList *data) {
     if (!(*flags & kAudioUnitRenderAction_PostRender) || bus != 0 || !data || !data->mNumberBuffers || !frames) return noErr;
+    if (atomic_load_explicit(&sg_externalFeeding, memory_order_relaxed)) return noErr;
     if (!atomic_load_explicit(&sg_listening, memory_order_relaxed) || refCon != SGPlayerMusicOutput()) return noErr;
     if (*flags & kAudioUnitRenderAction_OutputIsSilence) return noErr;
 
@@ -179,6 +180,36 @@ static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const 
     }
     if (atomic_load_explicit(&sg_head, memory_order_relaxed) != headBefore) dispatch_semaphore_signal(sg_wake);
     return noErr;
+}
+
+static SGMusicAnalyzer sg_extAnalyzer;
+
+void SGMusicHapticsSetExternalActive(BOOL active) {
+    atomic_store_explicit(&sg_externalFeeding, active ? true : false, memory_order_release);
+}
+
+void SGMusicHapticsFeedExternal(const float *mono, uint32_t frames, double sampleRate) {
+    if (!sg_wake || !atomic_load_explicit(&sg_listening, memory_order_relaxed)) return;
+    if (!mono || !frames || sampleRate <= 0 || sg_secondsPerTick <= 0) return;
+
+    static double extAnalyzedRate;
+    static unsigned extAnalyzedGen;
+    unsigned generation = atomic_load_explicit(&sg_generation, memory_order_relaxed);
+    if (sampleRate != extAnalyzedRate || generation != extAnalyzedGen) {
+        SGMusicAnalyzerReset(&sg_extAnalyzer, sampleRate, 1 / sg_secondsPerTick);
+        extAnalyzedRate = sampleRate;
+        extAnalyzedGen = generation;
+    }
+
+    uint64_t hostTime = mach_absolute_time();
+    unsigned headBefore = atomic_load_explicit(&sg_head, memory_order_relaxed);
+    for (UInt32 done = 0; done < frames;) {
+        UInt32 count = MIN(frames - done, (UInt32)kMonoFrames);
+        uint64_t chunkTime = hostTime + (uint64_t)(done / sampleRate / sg_secondsPerTick);
+        SGMusicAnalyzerProcess(&sg_extAnalyzer, mono + done, count, chunkTime, pushEvent, NULL);
+        done += count;
+    }
+    if (atomic_load_explicit(&sg_head, memory_order_relaxed) != headBefore) dispatch_semaphore_signal(sg_wake);
 }
 
 #pragma mark - the output unit

@@ -1,22 +1,55 @@
-// Hybrid YouTube Liquid Glass Mini-Player Card, Full Player (Video / Cover / Lyrics) & Queue Sheet.
+// 1:1 Vitrine Redesigned YouTube Player, Apple Music Card Morph, Mini-Player Card, Real SGRKaraokeView & Queue Sheet.
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
 #import <objc/runtime.h>
 #import "Core/SGCore.h"
 #import "Settings/SGPageStyle.h"
 #import "Redesigned/Kit/SGRKit.h"
+#import "Redesigned/Kit/SGRFluid.h"
+#import "Redesigned/Lyrics/SGRKaraokeView.h"
+#import "Redesigned/Navbar/Navbar.h"
 #import "Redesigned/NowPlayingBar/NowPlayingBar.h"
 #import "Redesigned/Player/Player.h"
+#import "Shared/Gestures/Gestures.h"
+#import "Shared/Haptics/Haptics.h"
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/LyricsSources/LyricsSources.h"
 #import "Shared/Player/PlayerState.h"
+#import "Shared/Player/SleepTimer.h"
+#import "Shared/Player/SpeedPitch.h"
 #import "Shared/YouTube/SGYouTube.h"
 #import "SGRYouTubeMV.h"
+
+static const CGFloat kCardRadius = 24.0;
+static const CGFloat kVideoRadius = 18.0;
+static const CGFloat kThumbSide = 72.0;
+static const CGFloat kThumbGap = 16.0;
+static const CGFloat kStageMargin = 24.0;
+static const CGFloat kPausedScale = 0.84;
+static const CGFloat kScrubRestH = 7.0;
+static const CGFloat kScrubHeldH = 12.0;
+static const CGFloat kFooterRowAboveSafe = 20.0;
+static const CGFloat kFooterRowMinBottom = 34.0;
+static const NSTimeInterval kLyricsRestSeconds = 4.0;
 
 static const void *kBarCardKey = &kBarCardKey;
 static const void *kBarGlassKey = &kBarGlassKey;
 static const void *kBarFilmKey = &kBarFilmKey;
+static const void *kBarDimKey = &kBarDimKey;
 static const void *kPlayerGlassKey = &kPlayerGlassKey;
+static const void *kShadowPlateKey = &kShadowPlateKey;
+static const void *kThumbShadowKey = &kThumbShadowKey;
+static const void *kHoldBadgeGlassKey = &kHoldBadgeGlassKey;
+static const void *kChipGlassKey = &kChipGlassKey;
+
+typedef NS_ENUM(NSInteger, SGRYTStageMode) {
+    SGRYTStageVideo = 0,
+    SGRYTStageCover = 1,
+    SGRYTStageLyrics = 2,
+};
+
+#pragma mark - Formatting & Image Helpers
 
 static NSString *ytFormatMMSS(double seconds) {
     if (!isfinite(seconds) || seconds < 0) seconds = 0;
@@ -24,78 +57,300 @@ static NSString *ytFormatMMSS(double seconds) {
     return [NSString stringWithFormat:@"%ld:%02ld", (long)(total / 60), (long)(total % 60)];
 }
 
-static void ytLoadThumbInto(UIImageView *iv, NSURL *url, NSString *vid) {
-    if (!iv) return;
-    if (!url || !vid.length) {
-        iv.image = nil;
-        return;
+static CGFloat deviceScreenRadius(void) {
+    static CGFloat r = 55.0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        @try {
+            id val = [UIScreen.mainScreen valueForKey:@"_displayCornerRadius"];
+            if ([val respondsToSelector:@selector(doubleValue)] && [val doubleValue] > 0) r = [val doubleValue];
+        } @catch (__unused NSException *e) {}
+    });
+    return r;
+}
+
+static BOOL isExternalAudioRouteActive(void) {
+    AVAudioSessionPortDescription *port = AVAudioSession.sharedInstance.currentRoute.outputs.firstObject;
+    if (!port) return NO;
+    NSString *t = port.portType;
+    return ![t isEqualToString:AVAudioSessionPortBuiltInSpeaker] && ![t isEqualToString:AVAudioSessionPortBuiltInReceiver];
+}
+
+static NSString *ytSpeedLabelText(double speed) {
+    NSString *text = [NSString stringWithFormat:@"%.2f", speed];
+    while ([text hasSuffix:@"0"]) text = [text substringToIndex:text.length - 1];
+    if ([text hasSuffix:@"."]) text = [text substringToIndex:text.length - 1];
+    return [text stringByAppendingString:@"×"];
+}
+
+static void triggerControlPressSpring(UIView *view, BOOL pressed, CGFloat scale) {
+    if (SGUseLegacyGlass()) return;
+    SGRAnimate(SGRMotionPress, ^{
+        view.transform = pressed ? CGAffineTransformMakeScale(scale, scale) : CGAffineTransformIdentity;
+    }, nil);
+}
+
+#pragma mark - Glyph Control Button (Vitrine 1:1 Control Behavior)
+
+@interface SGRYTGlyphButton : UIControl
+@property (nonatomic, strong, readonly) SGRGlyphView *glyph;
+@property (nonatomic, strong) UIView *pressTarget;
+@property (nonatomic) CGFloat pressScale;
+@property (nonatomic, copy) void (^onTap)(void);
++ (instancetype)buttonWithSymbol:(NSString *)symbol pointSize:(CGFloat)size weight:(UIImageSymbolWeight)weight label:(NSString *)label;
+- (void)setSymbol:(NSString *)symbol animated:(BOOL)animated;
+@end
+
+@implementation SGRYTGlyphButton
+
++ (instancetype)buttonWithSymbol:(NSString *)symbol pointSize:(CGFloat)size weight:(UIImageSymbolWeight)weight label:(NSString *)label {
+    SGRYTGlyphButton *btn = [SGRYTGlyphButton new];
+    btn->_pressScale = 0.88;
+    SGRGlyphView *gv = [[SGRGlyphView alloc] initWithSymbol:symbol pointSize:size weight:weight];
+    gv.userInteractionEnabled = NO;
+    gv.isAccessibilityElement = NO;
+    gv.tintColor = SGRPrimary();
+    gv.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin
+                        | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    btn->_glyph = gv;
+    [btn addSubview:gv];
+    btn.accessibilityLabel = label;
+    btn.isAccessibilityElement = YES;
+    btn.accessibilityTraits = UIAccessibilityTraitButton;
+    [btn addTarget:btn action:@selector(handleDown) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [btn addTarget:btn action:@selector(handleUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchDragExit | UIControlEventTouchCancel];
+    [btn addTarget:btn action:@selector(handleTap) forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (void)setSymbol:(NSString *)symbol animated:(BOOL)animated {
+    [_glyph setSymbol:symbol animated:animated];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGPoint mid = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    if (!CGPointEqualToPoint(_glyph.center, mid)) _glyph.center = mid;
+}
+
+- (void)setEnabled:(BOOL)enabled {
+    [super setEnabled:enabled];
+    self.alpha = enabled ? 1.0 : 0.35;
+}
+
+- (void)handleDown {
+    triggerControlPressSpring(_pressTarget ?: _glyph, YES, _pressScale);
+}
+
+- (void)handleUp {
+    triggerControlPressSpring(_pressTarget ?: _glyph, NO, 1.0);
+}
+
+- (void)handleTap {
+    if (_onTap) _onTap();
+}
+
+@end
+
+#pragma mark - Apple Music Slim Capsule Scrubber (matches PlayerControls.x + PlayerVolume.m)
+
+@interface SGRYTCapsuleScrubber : UIControl
+@property (nonatomic) double value;
+@property (nonatomic) double maximumValue;
+@property (nonatomic, readonly, getter=isScrubbing) BOOL scrubbing;
+@property (nonatomic, copy) void (^onScrubBegan)(void);
+@property (nonatomic, copy) void (^onScrubChanged)(double value);
+@property (nonatomic, copy) void (^onScrubEnded)(double value);
+@end
+
+@implementation SGRYTCapsuleScrubber {
+    UIView *_track;
+    UIView *_fill;
+    BOOL _held;
+    NSInteger _lastTenth;
+    BOOL _atEdge;
+    double _scrubStartValue;
+    CGFloat _scrubStartX;
+    CGFloat _trackSpan;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _maximumValue = 1.0;
+    _track = [UIView new];
+    _track.clipsToBounds = YES;
+    _track.userInteractionEnabled = NO;
+    _track.layer.cornerCurve = kCACornerCurveContinuous;
+    _track.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.24];
+    _fill = [UIView new];
+    _fill.userInteractionEnabled = NO;
+    _fill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.75];
+    [_track addSubview:_fill];
+    [self addSubview:_track];
+    self.isAccessibilityElement = YES;
+    self.accessibilityLabel = @"Playback position";
+    self.accessibilityTraits = UIAccessibilityTraitAdjustable;
+    return self;
+}
+
+- (BOOL)isScrubbing {
+    return _held;
+}
+
+- (void)setValue:(double)value {
+    if (_held) return;
+    _value = fmax(0.0, fmin(_maximumValue > 0 ? _maximumValue : 1.0, isfinite(value) ? value : 0.0));
+    [self updateFill];
+}
+
+- (void)setMaximumValue:(double)maximumValue {
+    _maximumValue = fmax(1.0, isfinite(maximumValue) ? maximumValue : 1.0);
+    if (!_held) [self updateFill];
+}
+
+- (void)updateFill {
+    CGFloat w = _track.bounds.size.width;
+    CGFloat h = _track.bounds.size.height;
+    double share = _maximumValue > 0 ? fmax(0.0, fmin(1.0, _value / _maximumValue)) : 0.0;
+    _fill.frame = CGRectMake(0, 0, round(w * share), h);
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (!_held) [self placeTrackAnimated:NO];
+}
+
+- (void)placeTrackAnimated:(BOOL)animated {
+    CGFloat w = self.bounds.size.width;
+    CGFloat midY = CGRectGetMidY(self.bounds);
+    CGFloat h = _held ? kScrubHeldH : kScrubRestH;
+    CGFloat pad = _held ? 3.0 : 0.0;
+    CGRect tf = CGRectMake(-pad, round(midY - h * 0.5), w + 2.0 * pad, h);
+    void (^apply)(void) = ^{
+        self->_track.frame = tf;
+        self->_track.layer.cornerRadius = h * 0.5;
+        self->_fill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:self->_held ? 1.0 : 0.72];
+        [self updateFill];
+    };
+    if (animated) SGRAnimate(SGRMotionPress, apply, nil);
+    else apply();
+}
+
+- (void)checkHapticsForShare:(double)share {
+    NSInteger tenth = (NSInteger)floor(fmin(0.9999, fmax(0.0, share)) * 10.0);
+    BOOL edge = (share <= 0.005 || share >= 0.995);
+    if (edge && !_atEdge) {
+        SGPlayFeedback(SGFeedbackEdge);
+    } else if (!edge && tenth != _lastTenth && _lastTenth >= 0) {
+        SGPlayFeedback(SGFeedbackDetent);
     }
-    objc_setAssociatedObject(iv, @selector(setImage:), vid, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    __weak UIImageView *weakIV = iv;
-    [[NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if (!data.length) return;
-        UIImage *img = [UIImage imageWithData:data];
-        if (!img) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            UIImageView *strongIV = weakIV;
-            if (!strongIV) return;
-            NSString *expected = objc_getAssociatedObject(strongIV, @selector(setImage:));
-            if ([expected isEqualToString:vid]) strongIV.image = img;
-        });
-    }] resume];
+    _atEdge = edge;
+    _lastTenth = tenth;
 }
 
-static UIButton *makeWhiteSymbolButton(NSString *symbol, CGFloat pointSize, NSString *a11yLabel) {
-    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-    cfg.baseForegroundColor = UIColor.whiteColor;
-    cfg.contentInsets = NSDirectionalEdgeInsetsZero;
-    cfg.preferredSymbolConfigurationForImage =
-        [UIImageSymbolConfiguration configurationWithPointSize:pointSize weight:UIImageSymbolWeightSemibold];
-    cfg.image = [UIImage systemImageNamed:symbol];
-    UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
-    b.accessibilityLabel = a11yLabel;
-    return b;
+- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    _held = YES;
+    CGPoint p = [touch locationInView:self];
+    CGFloat w = MAX(1.0, self.bounds.size.width);
+    double share = fmax(0.0, fmin(1.0, p.x / w));
+    _value = share * _maximumValue;
+    _scrubStartValue = _value;
+    _scrubStartX = p.x;
+    _trackSpan = w;
+    _lastTenth = (NSInteger)floor(share * 10.0);
+    _atEdge = NO;
+    SGPrepareFeedback(SGFeedbackDetent);
+    SGPlayFeedback(SGFeedbackGrab);
+    [self placeTrackAnimated:YES];
+    if (_onScrubBegan) _onScrubBegan();
+    if (_onScrubChanged) _onScrubChanged(_value);
+    return YES;
 }
 
-static void updateSymbolButton(UIButton *b, NSString *symbol, CGFloat pointSize, UIColor *color) {
-    UIButtonConfiguration *cfg = [b.configuration copy] ?: [UIButtonConfiguration plainButtonConfiguration];
-    cfg.baseForegroundColor = color ?: UIColor.whiteColor;
-    cfg.preferredSymbolConfigurationForImage =
-        [UIImageSymbolConfiguration configurationWithPointSize:pointSize weight:UIImageSymbolWeightSemibold];
-    cfg.image = [UIImage systemImageNamed:symbol];
-    b.configuration = cfg;
+- (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    CGPoint p = [touch locationInView:self];
+    double deltaShare = (p.x - _scrubStartX) / MAX(1.0, _trackSpan);
+    double newVal = fmax(0.0, fmin(_maximumValue, _scrubStartValue + deltaShare * _maximumValue));
+    _value = newVal;
+    [self updateFill];
+    double share = _maximumValue > 0 ? newVal / _maximumValue : 0;
+    [self checkHapticsForShare:share];
+    if (_onScrubChanged) _onScrubChanged(newVal);
+    return YES;
 }
 
-#pragma mark - Mini-Player Card Overlay (NowPlayingBar replacement while YouTube Transport runs)
+- (void)finishTracking {
+    if (!_held) return;
+    _held = NO;
+    SGPlayFeedback(SGFeedbackRelease);
+    [self placeTrackAnimated:YES];
+    if (_onScrubEnded) _onScrubEnded(_value);
+}
+
+- (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    [self finishTracking];
+}
+
+- (void)cancelTrackingWithEvent:(UIEvent *)event {
+    [self finishTracking];
+}
+
+@end
+
+#pragma mark - Mini-Player Card Overlay (1:1 NowPlayingBar Match + Inline Tab-Bar Docking)
 
 @interface SGRYouTubeBarCard : UIView
 - (void)syncWithTransport;
+- (CGRect)artworkFrameInView:(UIView *)target;
 @end
 
+static UIView *makeAirPlayRoutePicker(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/Frameworks/AVKit.framework/AVKit", RTLD_LAZY);
+    });
+    Class cls = NSClassFromString(@"AVRoutePickerView");
+    UIView *picker = cls ? [cls new] : [UIView new];
+    picker.tintColor = UIColor.clearColor;
+    picker.alpha = 0.02;
+    @try {
+        [picker setValue:UIColor.clearColor forKey:@"activeTintColor"];
+    } @catch (__unused NSException *e) {}
+    return picker;
+}
+
 @implementation SGRYouTubeBarCard {
+    UIView *_glassHost;
     UIImageView *_artwork;
     SGMarqueeLabel *_titleLabel;
     SGMarqueeLabel *_artistLabel;
-    UIButton *_playBtn;
-    UIButton *_nextBtn;
+    UIView *_routeHolder;
+    UIView *_routePicker;
+    SGRGlyphView *_routeGlyph;
+    SGRYTGlyphButton *_playBtn;
     UIView *_progressTrack;
     UIView *_progressFill;
     NSTimer *_timer;
     NSString *_loadedVID;
+    id _routeObserver;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    self.layer.cornerRadius = 24;
+    self.layer.cornerRadius = kCardRadius;
     self.layer.cornerCurve = kCACornerCurveContinuous;
-    self.clipsToBounds = YES;
+
+    _glassHost = [[UIView alloc] initWithFrame:self.bounds];
+    _glassHost.userInteractionEnabled = NO;
+    _glassHost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self addSubview:_glassHost];
 
     _artwork = [UIImageView new];
     _artwork.contentMode = UIViewContentModeScaleAspectFill;
     _artwork.clipsToBounds = YES;
-    _artwork.layer.cornerRadius = 20;
-    _artwork.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+    _artwork.layer.cornerRadius = 20.0;
+    _artwork.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
     [self addSubview:_artwork];
 
     _titleLabel = [SGMarqueeLabel new];
@@ -108,17 +363,28 @@ static void updateSymbolButton(UIButton *b, NSString *symbol, CGFloat pointSize,
     _artistLabel.textColor = SGRSecondary();
     [self addSubview:_artistLabel];
 
-    _playBtn = makeWhiteSymbolButton(@"play.fill", 17, @"Play or Pause");
-    [_playBtn addTarget:self action:@selector(playTapped) forControlEvents:UIControlEventTouchUpInside];
+    _routeHolder = [UIView new];
+    _routePicker = makeAirPlayRoutePicker();
+    [_routeHolder addSubview:_routePicker];
+
+    _routeGlyph = [[SGRGlyphView alloc] initWithSymbol:@"airplayaudio" pointSize:16 weight:UIImageSymbolWeightRegular];
+    _routeGlyph.userInteractionEnabled = NO;
+    _routeGlyph.isAccessibilityElement = NO;
+    _routeGlyph.tintColor = SGRSecondary();
+    [_routeHolder addSubview:_routeGlyph];
+    [self addSubview:_routeHolder];
+
+    _playBtn = [SGRYTGlyphButton buttonWithSymbol:@"play.fill" pointSize:18 weight:UIImageSymbolWeightRegular label:@"Play or Pause"];
+    _playBtn.onTap = ^{
+        BOOL wasPaused = [[SGYouTubeTransport shared] isPaused];
+        SGPlayFeedback(wasPaused ? SGFeedbackPlay : SGFeedbackPause);
+        [[SGYouTubeTransport shared] togglePlayPause];
+    };
     [self addSubview:_playBtn];
 
-    _nextBtn = makeWhiteSymbolButton(@"forward.fill", 15, @"Next Video");
-    [_nextBtn addTarget:self action:@selector(nextTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self addSubview:_nextBtn];
-
     _progressTrack = [UIView new];
-    _progressTrack.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
-    _progressTrack.layer.cornerRadius = 1;
+    _progressTrack.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
+    _progressTrack.layer.cornerRadius = 1.0;
     _progressTrack.clipsToBounds = YES;
     [self addSubview:_progressTrack];
 
@@ -141,23 +407,47 @@ static void updateSymbolButton(UIButton *b, NSString *symbol, CGFloat pointSize,
     _timer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
         [weakSelf updateProgress];
     }];
+    _routeObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf updateRouteTint];
+        });
+    }];
+    [self ensureGlass];
+    [self updateRouteTint];
     [self syncWithTransport];
     return self;
 }
 
 - (void)dealloc {
     [_timer invalidate];
+    if (_routeObserver) [NSNotificationCenter.defaultCenter removeObserver:_routeObserver];
 }
 
-- (void)playTapped {
-    [[SGYouTubeTransport shared] togglePlayPause];
+- (void)ensureGlass {
+    if (self.bounds.size.width < 10 || self.bounds.size.height < 10) return;
+    if (@available(iOS 26.0, *)) {
+        UIView *pane = SGGlassFor(_glassHost, kBarGlassKey);
+        pane.frame = _glassHost.bounds;
+        SGShapeGlass(pane, kCardRadius, YES);
+    } else {
+        SGRGlassFloatingCard(_glassHost, kBarGlassKey, kBarFilmKey, kCardRadius);
+        UIView *pane = objc_getAssociatedObject(_glassHost, kBarGlassKey);
+        if (pane) SGRDarkenGlass(pane, kBarDimKey, kCardRadius, SGRBarDim);
+    }
+}
+
+- (CGRect)artworkFrameInView:(UIView *)target {
+    if (!target || !_artwork.window) return CGRectNull;
+    return [_artwork convertRect:_artwork.bounds toView:target];
 }
 
 - (void)nextTapped {
+    SGPlayFeedback(SGFeedbackSkip);
     [[SGYouTubeTransport shared] skipNext];
 }
 
 - (void)prevTapped {
+    SGPlayFeedback(SGFeedbackSkip);
     [[SGYouTubeTransport shared] skipPrevious];
 }
 
@@ -165,17 +455,35 @@ static void updateSymbolButton(UIButton *b, NSString *symbol, CGFloat pointSize,
     SGRPresentYouTubeFullPlayer();
 }
 
+- (void)updateRouteTint {
+    BOOL ext = isExternalAudioRouteActive();
+    _routeGlyph.tintColor = ext ? SGRAccent() : SGRSecondary();
+}
+
 - (void)syncWithTransport {
     SGYouTubeTransport *xt = [SGYouTubeTransport shared];
     SGYouTubeCandidate *c = xt.currentTrack;
     if (!c) return;
-    if (![_loadedVID isEqualToString:c.videoID]) {
+    NSString *cleanTitle = nil, *cleanArtist = nil;
+    SGYouTubeParseTitleAndArtist(c.title ?: @"YouTube", c.channelName ?: @"YouTube", &cleanTitle, &cleanArtist);
+    _titleLabel.text = cleanTitle;
+    _artistLabel.text = cleanArtist;
+    if (xt.artworkImage) {
+        _artwork.image = xt.artworkImage;
         _loadedVID = [c.videoID copy];
-        ytLoadThumbInto(_artwork, c.thumbnailURL, c.videoID);
+    } else if (![_loadedVID isEqualToString:c.videoID]) {
+        _loadedVID = [c.videoID copy];
+        __weak SGRYouTubeBarCard *weakSelf = self;
+        NSString *vid = [c.videoID copy];
+        SGYouTubeFetchBestArtwork(vid, c.thumbnailURL, ^(UIImage *img) {
+            SGRYouTubeBarCard *sc = weakSelf;
+            if (!sc || ![sc->_loadedVID isEqualToString:vid] || !img) return;
+            sc->_artwork.image = img;
+        });
     }
-    _titleLabel.text = c.title ?: @"YouTube";
-    _artistLabel.text = c.channelName ?: @"YouTube";
-    updateSymbolButton(_playBtn, [xt isPaused] ? @"play.fill" : @"pause.fill", 17, UIColor.whiteColor);
+    BOOL paused = [xt isPaused];
+    [_playBtn setSymbol:(paused ? @"play.fill" : @"pause.fill") animated:(self.window != nil)];
+    [self updateRouteTint];
     [self updateProgress];
     [self setNeedsLayout];
 }
@@ -192,34 +500,39 @@ static void updateSymbolButton(UIButton *b, NSString *symbol, CGFloat pointSize,
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [self ensureGlass];
     CGRect b = self.bounds;
     CGFloat h = b.size.height;
     CGFloat w = b.size.width;
     BOOL narrow = w < 260.0;
+    BOOL hideConnect = SGFlag(SGRHideBarConnect, NO) || (narrow && !SGFlag(SGRKeyBarInlineConnect, NO));
 
-    _artwork.frame = CGRectMake(8, floor((h - 40.0) * 0.5), 40, 40);
+    _artwork.frame = CGRectMake(8, floor((h - 40.0) * 0.5), 40.0, 40.0);
 
-    CGFloat btnW = 36;
-    CGFloat rightEdge = w - 6;
-    _nextBtn.hidden = narrow;
-    if (!narrow) {
-        _nextBtn.frame = CGRectMake(rightEdge - btnW, floor((h - 36) * 0.5), btnW, 36);
-        rightEdge = CGRectGetMinX(_nextBtn.frame) - 2;
+    CGFloat btnW = 36.0;
+    CGFloat rightEdge = w - 8.0;
+    _playBtn.frame = CGRectMake(rightEdge - btnW, floor((h - 36.0) * 0.5), btnW, 36.0);
+    rightEdge = CGRectGetMinX(_playBtn.frame) - 2.0;
+
+    _routeHolder.hidden = hideConnect;
+    if (!hideConnect) {
+        _routeHolder.frame = CGRectMake(rightEdge - 32.0, floor((h - 36.0) * 0.5), 32.0, 36.0);
+        _routePicker.frame = _routeHolder.bounds;
+        _routeGlyph.center = CGPointMake(CGRectGetMidX(_routeHolder.bounds), CGRectGetMidY(_routeHolder.bounds));
+        rightEdge = CGRectGetMinX(_routeHolder.frame) - 4.0;
     }
-    _playBtn.frame = CGRectMake(rightEdge - btnW, floor((h - 36) * 0.5), btnW, 36);
-    rightEdge = CGRectGetMinX(_playBtn.frame) - 6;
 
-    CGFloat textX = CGRectGetMaxX(_artwork.frame) + 10;
-    CGFloat textW = MAX(20, rightEdge - textX);
+    CGFloat textX = CGRectGetMaxX(_artwork.frame) + 10.0;
+    CGFloat textW = MAX(20.0, rightEdge - textX);
     if (narrow) {
         _artistLabel.hidden = YES;
-        _titleLabel.frame = CGRectMake(textX, floor((h - 20) * 0.5), textW, 20);
+        _titleLabel.frame = CGRectMake(textX, floor((h - 20.0) * 0.5), textW, 20.0);
     } else {
         _artistLabel.hidden = NO;
-        _titleLabel.frame = CGRectMake(textX, 9, textW, 19);
-        _artistLabel.frame = CGRectMake(textX, 29, textW, 16);
+        _titleLabel.frame = CGRectMake(textX, 9.0, textW, 19.0);
+        _artistLabel.frame = CGRectMake(textX, 29.0, textW, 16.0);
     }
-    _progressTrack.frame = CGRectMake(52, h - 5, MAX(40, w - 104), 2);
+    _progressTrack.frame = CGRectMake(52.0, h - 5.0, MAX(40.0, w - 104.0), 2.0);
     [self updateProgress];
 }
 
@@ -251,7 +564,7 @@ static void updateSymbolButton(UIButton *b, NSString *symbol, CGFloat pointSize,
     self.title = @"Up Next & Radio";
     self.view.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
     self.tableView.backgroundColor = self.view.backgroundColor;
-    self.tableView.separatorColor = [UIColor colorWithWhite:1 alpha:0.10];
+    self.tableView.separatorColor = [UIColor colorWithWhite:1.0 alpha:0.10];
     self.tableView.rowHeight = 64.0;
 
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose
@@ -306,7 +619,7 @@ static void updateSymbolButton(UIButton *b, NSString *symbol, CGFloat pointSize,
     SGRYouTubeQueueCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ytQueueCell"];
     if (!cell) {
         cell = [[SGRYouTubeQueueCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"ytQueueCell"];
-        cell.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06];
+        cell.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
     }
     SGYouTubeTransport *xt = [SGYouTubeTransport shared];
     SGYouTubeCandidate *c = indexPath.section == 0 ? xt.currentTrack
@@ -314,13 +627,15 @@ static void updateSymbolButton(UIButton *b, NSString *symbol, CGFloat pointSize,
         : xt.radioQueue[indexPath.row];
     cell.representedVID = c.videoID;
 
+    NSString *parsedTitle = nil, *parsedArtist = nil;
+    SGYouTubeParseTitleAndArtist(c.title ?: c.videoID, c.channelName ?: @"YouTube", &parsedTitle, &parsedArtist);
     NSString *dur = c.durationSeconds > 0 ? ytFormatMMSS(c.durationSeconds) : @"YouTube";
     UIListContentConfiguration *cfg = [UIListContentConfiguration subtitleCellConfiguration];
-    cfg.text = c.title ?: c.videoID;
-    cfg.secondaryText = [NSString stringWithFormat:@"%@ · %@", c.channelName ?: @"YouTube", dur];
+    cfg.text = parsedTitle;
+    cfg.secondaryText = [NSString stringWithFormat:@"%@ · %@", parsedArtist, dur];
     cfg.textProperties.numberOfLines = 1;
     cfg.textProperties.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightSemibold];
-    cfg.textProperties.color = indexPath.section == 0 ? (SGRAccentColor() ?: UIColor.systemGreenColor) : UIColor.labelColor;
+    cfg.textProperties.color = indexPath.section == 0 ? SGRAccent() : UIColor.labelColor;
     cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
     cfg.image = [UIImage systemImageNamed:@"play.rectangle.fill"];
     cfg.imageProperties.maximumSize = CGSizeMake(64, 40);
@@ -383,22 +698,12 @@ void SGRPresentYouTubeQueueSheet(UIViewController *presenter) {
     [top presentViewController:nav animated:YES completion:nil];
 }
 
-#pragma mark - Standalone Lyrics Pane (SGLyricsFetch Waterfall for Vocaloid / J-POP / Covers)
+#pragma mark - 1:1 Redesigned YouTube Full Player
 
-@interface SGRYTLyricsRowCell : UITableViewCell
-@end
-@implementation SGRYTLyricsRowCell
-@end
-
-typedef NS_ENUM(NSInteger, SGRYTPlayerDisplay) {
-    SGRYTPlayerDisplayVideo = 0,
-    SGRYTPlayerDisplayCover = 1,
-    SGRYTPlayerDisplayLyrics = 2,
-};
-
-#pragma mark - Fullscreen Liquid Glass YouTube Player Controller
-
-@interface SGRYouTubePlayerController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@interface SGRYouTubePlayerController : UIViewController <UIGestureRecognizerDelegate, UIViewControllerTransitioningDelegate, UIViewControllerAnimatedTransitioning>
+- (UIView *)morphSheetView;
+- (UIImage *)currentArtworkImage;
+- (CGRect)stageArtworkFrameInView:(UIView *)target;
 @end
 
 static __weak SGRYouTubePlayerController *sg_fullPlayer;
@@ -406,374 +711,863 @@ static __weak SGRYouTubePlayerController *sg_fullPlayer;
 @implementation SGRYouTubePlayerController {
     UIView *_sheet;
     SGRArtworkField *_field;
+    UIView *_visualiser;
 
     UIButton *_closeBtn;
-    UILabel *_headerBadge;
+    UILabel *_headerContext;
     UIButton *_moreBtn;
 
+    UIView *_videoWrap;
     SGRVideoSurfaceView *_videoSurface;
-    UIView *_coverContainer;
+    UIView *_videoPillsBar;
+    UIButton *_pillArtwork;
+    UIButton *_pillRadio;
+    UIButton *_pillSpeed;
+    UIButton *_pillQueue;
+
+    UIView *_coverStage;
     UIImageView *_coverArtwork;
-    UIButton *_switchVideoPill;
+    UIView *_hold2xBadge;
+    UILabel *_hold2xLabel;
+    UIButton *_switchToVideoChip;
 
-    UIView *_lyricsContainer;
-    UIImageView *_lyricsMiniThumb;
-    UILabel *_lyricsTrackTitle;
-    UILabel *_lyricsStatusLabel;
-    UITableView *_lyricsTable;
-    UIButton *_lyricsBackPill;
+    UIView *_lyricsThumb;
+    UIImageView *_lyricsThumbImage;
+    UIView *_lyricsStage;
+    SGRKaraokeView *_karaokeView;
+    UILabel *_lyricsEmptyLabel;
+    BOOL _lyricsAlone;
+    NSTimer *_lyricsRestTimer;
+    UITapGestureRecognizer *_lyricsWakeTap;
 
+    UIView *_infoRow;
     SGMarqueeLabel *_titleLabel;
+    UIButton *_artistButton;
     SGMarqueeLabel *_artistLabel;
-    UISlider *_scrubber;
+    SGRYTGlyphButton *_infoActionBtn;
+
+    UIView *_controlsBlock;
+    SGRYTCapsuleScrubber *_scrubber;
     UILabel *_elapsedLabel;
     UILabel *_remainingLabel;
+    BOOL _showTotalDuration;
 
-    UIButton *_repeatBtn;
-    UIButton *_prevBtn;
-    UIButton *_playBtn;
-    UIButton *_nextBtn;
-    UIButton *_radioBtn;
+    SGRYTGlyphButton *_shuffleBtn;
+    SGRYTGlyphButton *_prevBtn;
+    SGRYTGlyphButton *_playBtn;
+    SGRYTGlyphButton *_nextBtn;
+    SGRYTGlyphButton *_repeatBtn;
+    UIView *_repeatDot;
 
-    UIButton *_footerLyricsBtn;
-    UIButton *_footerFullscreenBtn;
-    UIButton *_footerQueueBtn;
-    UILabel *_queueBadge;
+    UIView *_volumeRow;
 
-    SGRYTPlayerDisplay _displayMode;
+    UIView *_footerRow;
+    SGRGlyphButton *_footerLyricsBtn;
+    UIView *_footerRouteWrap;
+    UIView *_footerRoutePicker;
+    SGRGlyphView *_footerRouteGlyph;
+    SGRGlyphButton *_footerQueueBtn;
+
+    UIPanGestureRecognizer *_dismissPan;
+    SGRYTStageMode _stageMode;
+    SGRYTStageMode _lastMediaStage; // Video or Cover when exiting lyrics
     BOOL _draggingScrubber;
+    BOOL _holding2x;
+    float _rateBefore2x;
     BOOL _coverPausedScale;
     NSString *_loadedArtVID;
-
-    NSArray<SGKaraokeLine *> *_lyricLines;
-    NSArray<NSString *> *_plainLyricLines;
-    NSString *_lyricProvider;
-    NSString *_lyricsLoadedVID;
-    NSInteger _activeLyricRow;
-    BOOL _lyricsLoading;
+    NSString *_loadedColorVID;
+    UIColor *_coverAccent;
+    BOOL _hideShuffle;
+    BOOL _hideRepeat;
+    BOOL _presenting;
 
     CADisplayLink *_displayLink;
-    id _observer;
-    UIViewController *_sourceHost;
+    id _transportObs;
+    id _lyricsObs;
+    id _fluidObs;
+    id _routeObs;
 }
 
 - (UIStatusBarStyle)preferredStatusBarStyle {
     return UIStatusBarStyleLightContent;
 }
 
+- (UIView *)morphSheetView {
+    return _sheet;
+}
+
+- (UIImage *)currentArtworkImage {
+    return _coverArtwork.image ?: [SGYouTubeTransport shared].artworkImage;
+}
+
+- (CGRect)stageArtworkFrameInView:(UIView *)target {
+    if (!target || !self.viewIfLoaded) return CGRectNull;
+    [self.viewIfLoaded layoutIfNeeded];
+    UIView *v = (_stageMode == SGRYTStageCover) ? _coverArtwork : _videoSurface;
+    if (!v || CGRectIsEmpty(v.bounds)) return CGRectNull;
+    return [v convertRect:v.bounds toView:target];
+}
+
+static UIButton *makeGlassPillButton(NSString *symbol, NSString *title) {
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.baseForegroundColor = UIColor.whiteColor;
+    cfg.image = [UIImage systemImageNamed:symbol];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11.5 weight:UIImageSymbolWeightSemibold];
+    cfg.imagePadding = 5.0;
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(6, 12, 6, 12);
+    cfg.attributedTitle = [[NSAttributedString alloc] initWithString:title ?: @"" attributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: UIColor.whiteColor,
+    }];
+    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    [btn sizeToFit];
+    btn.bounds = CGRectMake(0, 0, ceil(btn.bounds.size.width) + 4, 30.0);
+    SGRGlassCapsuleInside(btn, kChipGlassKey, btn.bounds.size, NO);
+    return btn;
+}
+
+static void updateGlassPillButton(UIButton *btn, NSString *symbol, NSString *title, UIColor *tint) {
+    UIButtonConfiguration *cfg = [btn.configuration copy] ?: [UIButtonConfiguration plainButtonConfiguration];
+    UIColor *col = tint ?: UIColor.whiteColor;
+    cfg.baseForegroundColor = col;
+    cfg.image = [UIImage systemImageNamed:symbol];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11.5 weight:UIImageSymbolWeightSemibold];
+    cfg.attributedTitle = [[NSAttributedString alloc] initWithString:title ?: @"" attributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: col,
+    }];
+    btn.configuration = cfg;
+    [btn sizeToFit];
+    btn.bounds = CGRectMake(0, 0, ceil(btn.bounds.size.width) + 4, 30.0);
+    SGRGlassCapsuleInside(btn, kChipGlassKey, btn.bounds.size, NO);
+}
+
+@interface UIButton (SGRYouTubeHeaderPress)
+- (void)sgr_headerDown;
+- (void)sgr_headerUp;
+@end
+
+static UIButton *makeHeaderCircleButton(NSString *symbol, NSString *label) {
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.baseForegroundColor = UIColor.whiteColor;
+    cfg.image = [UIImage systemImageNamed:symbol];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    btn.bounds = CGRectMake(0, 0, SGRGlassCircleSize, SGRGlassCircleSize);
+    btn.accessibilityLabel = label;
+    SGRGlassInside(btn, kPlayerGlassKey, SGRGlassCircleSize);
+    [btn addTarget:btn action:@selector(sgr_headerDown) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [btn addTarget:btn action:@selector(sgr_headerUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchDragExit | UIControlEventTouchCancel];
+    return btn;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     self.view.backgroundColor = UIColor.clearColor;
+    _hideShuffle = SGFlag(SGRKeyPlayerHideShuffle, NO);
+    _hideRepeat = SGFlag(SGRKeyPlayerHideRepeat, NO);
 
     _sheet = [UIView new];
-    _sheet.backgroundColor = UIColor.blackColor;
+    _sheet.backgroundColor = SGRNeutralField();
     _sheet.layer.cornerCurve = kCACornerCurveContinuous;
     _sheet.clipsToBounds = YES;
     [self.view addSubview:_sheet];
 
     _field = [[SGRArtworkField alloc] initWithFrame:UIScreen.mainScreen.bounds];
     _field.showsBackdrop = YES;
-    SGRPlayerBackgroundKind bg = SGRPlayerBackground();
-    _field.flows = (bg == SGRPlayerBackgroundColours);
-    _field.fluid = (bg >= SGRPlayerBackgroundFluid);
+    _field.bleed = UIEdgeInsetsMake(200, 0, 200, 0);
     [_sheet addSubview:_field];
+    [self applyBackgroundKindAnimated:NO];
 
-    _closeBtn = makeWhiteSymbolButton(@"chevron.down", 16, @"Minimize Player");
-    _closeBtn.bounds = CGRectMake(0, 0, SGRGlassCircleSize, SGRGlassCircleSize);
-    SGRGlassInside(_closeBtn, kPlayerGlassKey, SGRGlassCircleSize);
+    // Header row matching PlayerHeader.x
+    _closeBtn = makeHeaderCircleButton(@"chevron.down", @"Minimize Player");
     [_closeBtn addTarget:self action:@selector(dismissSelf) forControlEvents:UIControlEventTouchUpInside];
     [_sheet addSubview:_closeBtn];
 
-    _headerBadge = [UILabel new];
-    _headerBadge.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    _headerBadge.textColor = [UIColor colorWithWhite:1 alpha:0.82];
-    _headerBadge.textAlignment = NSTextAlignmentCenter;
-    _headerBadge.text = @"YouTube";
-    [_sheet addSubview:_headerBadge];
+    _headerContext = [UILabel new];
+    _headerContext.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    _headerContext.textColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+    _headerContext.textAlignment = NSTextAlignmentCenter;
+    _headerContext.text = @"YouTube";
+    [_sheet addSubview:_headerContext];
 
-    _moreBtn = makeWhiteSymbolButton(@"ellipsis", 16, @"More Options");
-    _moreBtn.bounds = CGRectMake(0, 0, SGRGlassCircleSize, SGRGlassCircleSize);
-    SGRGlassInside(_moreBtn, kPlayerGlassKey, SGRGlassCircleSize);
+    _moreBtn = makeHeaderCircleButton(@"ellipsis", @"More Options");
     _moreBtn.showsMenuAsPrimaryAction = YES;
     [_sheet addSubview:_moreBtn];
 
-    // 1. Video surface (default)
+    // Video Stage (with floating pill strip cleanly underneath)
+    _videoWrap = [UIView new];
+    [_sheet addSubview:_videoWrap];
+
     _videoSurface = [[SGRVideoSurfaceView alloc] initWithFrame:CGRectZero];
     _videoSurface.standaloneMode = YES;
     __weak SGRYouTubePlayerController *weakSelf = self;
     _videoSurface.onClose = ^{
-        [weakSelf setDisplayMode:SGRYTPlayerDisplayCover animated:YES];
+        [weakSelf setStageMode:SGRYTStageCover animated:YES];
     };
     _videoSurface.onOpenPicker = ^(UIView *src) {
         SGRPresentYouTubeQueueSheet(weakSelf);
     };
-    [_sheet addSubview:_videoSurface];
+    [_videoWrap addSubview:_videoSurface];
 
-    // 2. Artwork cover card mode
-    _coverContainer = [UIView new];
-    _coverContainer.hidden = YES;
-    _coverContainer.alpha = 0;
-    [_sheet addSubview:_coverContainer];
+    _videoPillsBar = [UIView new];
+    [_videoWrap addSubview:_videoPillsBar];
+
+    _pillArtwork = makeGlassPillButton(@"photo", @"Artwork");
+    [_pillArtwork addTarget:self action:@selector(switchToCoverMode) forControlEvents:UIControlEventTouchUpInside];
+    [_videoPillsBar addSubview:_pillArtwork];
+
+    _pillRadio = makeGlassPillButton(@"infinity", @"Radio");
+    [_pillRadio addTarget:self action:@selector(radioTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_videoPillsBar addSubview:_pillRadio];
+
+    _pillSpeed = makeGlassPillButton(@"speedometer", @"1×");
+    _pillSpeed.showsMenuAsPrimaryAction = YES;
+    [_videoPillsBar addSubview:_pillSpeed];
+
+    _pillQueue = makeGlassPillButton(@"list.bullet", @"Queue");
+    [_pillQueue addTarget:self action:@selector(queueTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_videoPillsBar addSubview:_pillQueue];
+
+    // Cover Stage (matching PlayerArtwork.x: 392x392 r=12 + SGRShadowPlate + 0.84 paused shrink + 2x hold + Gestures + swipes)
+    _coverStage = [UIView new];
+    _coverStage.hidden = YES;
+    _coverStage.alpha = 0;
+    [_sheet addSubview:_coverStage];
 
     _coverArtwork = [UIImageView new];
     _coverArtwork.contentMode = UIViewContentModeScaleAspectFill;
     _coverArtwork.clipsToBounds = YES;
     _coverArtwork.layer.cornerRadius = SGRRadiusArtwork;
     _coverArtwork.layer.cornerCurve = kCACornerCurveContinuous;
-    _coverArtwork.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06];
-    [_coverContainer addSubview:_coverArtwork];
-    SGRShadowPlate *plate = SGRShadowPlateIn(_coverContainer, kPlayerGlassKey);
+    _coverArtwork.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    _coverArtwork.userInteractionEnabled = YES;
+    SGRShadowPlate *plate = SGRShadowPlateIn(_coverStage, kShadowPlateKey);
     plate.cornerRadius = SGRRadiusArtwork;
+    [_coverStage addSubview:_coverArtwork];
 
-    UIButtonConfiguration *vpCfg = [UIButtonConfiguration plainButtonConfiguration];
-    vpCfg.baseForegroundColor = UIColor.whiteColor;
-    vpCfg.image = [UIImage systemImageNamed:@"play.rectangle.fill"];
-    vpCfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
-    vpCfg.title = @"Video";
-    vpCfg.imagePadding = 6;
-    vpCfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
-    _switchVideoPill = [UIButton buttonWithConfiguration:vpCfg primaryAction:nil];
-    [_switchVideoPill sizeToFit];
-    _switchVideoPill.bounds = CGRectMake(0, 0, ceil(_switchVideoPill.bounds.size.width) + 6, 32);
-    SGRGlassCapsuleInside(_switchVideoPill, kPlayerGlassKey, _switchVideoPill.bounds.size, NO);
-    [_switchVideoPill addTarget:self action:@selector(switchToVideoMode) forControlEvents:UIControlEventTouchUpInside];
-    [_coverContainer addSubview:_switchVideoPill];
+    _hold2xBadge = [UIView new];
+    _hold2xBadge.alpha = 0;
+    _hold2xBadge.userInteractionEnabled = NO;
+    _hold2xBadge.bounds = CGRectMake(0, 0, 74, 30);
+    SGRGlassCapsuleInside(_hold2xBadge, kHoldBadgeGlassKey, _hold2xBadge.bounds.size, NO);
+    _hold2xLabel = [UILabel new];
+    _hold2xLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+    _hold2xLabel.textColor = UIColor.whiteColor;
+    _hold2xLabel.textAlignment = NSTextAlignmentCenter;
+    _hold2xLabel.text = @"2× ⏩";
+    _hold2xLabel.frame = _hold2xBadge.bounds;
+    [_hold2xBadge addSubview:_hold2xLabel];
+    [_coverStage addSubview:_hold2xBadge];
 
-    // 3. Lyrics mode
-    _lyricsContainer = [UIView new];
-    _lyricsContainer.hidden = YES;
-    _lyricsContainer.alpha = 0;
-    [_sheet addSubview:_lyricsContainer];
+    _switchToVideoChip = makeGlassPillButton(@"play.rectangle.fill", @"Switch to video");
+    [_switchToVideoChip addTarget:self action:@selector(switchToVideoMode) forControlEvents:UIControlEventTouchUpInside];
+    [_coverStage addSubview:_switchToVideoChip];
 
-    _lyricsMiniThumb = [UIImageView new];
-    _lyricsMiniThumb.contentMode = UIViewContentModeScaleAspectFill;
-    _lyricsMiniThumb.clipsToBounds = YES;
-    _lyricsMiniThumb.layer.cornerRadius = 8;
-    _lyricsMiniThumb.layer.cornerCurve = kCACornerCurveContinuous;
-    [_lyricsContainer addSubview:_lyricsMiniThumb];
+    UILongPressGestureRecognizer *hold2x = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleCoverHold:)];
+    hold2x.minimumPressDuration = 0.35;
+    [_coverArtwork addGestureRecognizer:hold2x];
 
-    _lyricsTrackTitle = [UILabel new];
-    _lyricsTrackTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
-    _lyricsTrackTitle.textColor = UIColor.whiteColor;
-    _lyricsTrackTitle.numberOfLines = 2;
-    [_lyricsContainer addSubview:_lyricsTrackTitle];
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleCoverDoubleTap:)];
+    doubleTap.numberOfTapsRequired = 2;
+    [_coverArtwork addGestureRecognizer:doubleTap];
 
-    UIButtonConfiguration *lbCfg = [UIButtonConfiguration plainButtonConfiguration];
-    lbCfg.baseForegroundColor = UIColor.whiteColor;
-    lbCfg.image = [UIImage systemImageNamed:@"play.rectangle.fill"];
-    lbCfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightSemibold];
-    lbCfg.title = @"Video";
-    lbCfg.imagePadding = 4;
-    lbCfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 10, 0, 10);
-    _lyricsBackPill = [UIButton buttonWithConfiguration:lbCfg primaryAction:nil];
-    [_lyricsBackPill sizeToFit];
-    _lyricsBackPill.bounds = CGRectMake(0, 0, ceil(_lyricsBackPill.bounds.size.width) + 4, 28);
-    SGRGlassCapsuleInside(_lyricsBackPill, kPlayerGlassKey, _lyricsBackPill.bounds.size, NO);
-    [_lyricsBackPill addTarget:self action:@selector(switchToVideoMode) forControlEvents:UIControlEventTouchUpInside];
-    [_lyricsContainer addSubview:_lyricsBackPill];
+    UISwipeGestureRecognizer *swipeNext = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(nextTapped)];
+    swipeNext.direction = UISwipeGestureRecognizerDirectionLeft;
+    [_coverArtwork addGestureRecognizer:swipeNext];
 
-    _lyricsTable = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
-    _lyricsTable.dataSource = self;
-    _lyricsTable.delegate = self;
-    _lyricsTable.backgroundColor = UIColor.clearColor;
-    _lyricsTable.separatorStyle = UITableViewCellSeparatorStyleNone;
-    _lyricsTable.showsVerticalScrollIndicator = NO;
-    _lyricsTable.estimatedRowHeight = 44;
-    _lyricsTable.rowHeight = UITableViewAutomaticDimension;
-    [_lyricsContainer addSubview:_lyricsTable];
+    UISwipeGestureRecognizer *swipePrev = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(prevTapped)];
+    swipePrev.direction = UISwipeGestureRecognizerDirectionRight;
+    [_coverArtwork addGestureRecognizer:swipePrev];
 
-    _lyricsStatusLabel = [UILabel new];
-    _lyricsStatusLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
-    _lyricsStatusLabel.textColor = SGRSecondary();
-    _lyricsStatusLabel.textAlignment = NSTextAlignmentCenter;
-    _lyricsStatusLabel.numberOfLines = 3;
-    [_lyricsContainer addSubview:_lyricsStatusLabel];
+    // Lyrics Overlay (PlayerLyrics.x + REAL SGRKaraokeView)
+    _lyricsThumb = [UIView new];
+    _lyricsThumb.alpha = 0;
+    _lyricsThumb.hidden = YES;
+    _lyricsThumb.userInteractionEnabled = YES;
+    [_lyricsThumb addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(thumbCloseLyrics)]];
+    SGRShadowPlate *thumbPlate = SGRShadowPlateIn(_lyricsThumb, kThumbShadowKey);
+    thumbPlate.cornerRadius = SGRRadiusCover;
+    _lyricsThumbImage = [UIImageView new];
+    _lyricsThumbImage.contentMode = UIViewContentModeScaleAspectFill;
+    _lyricsThumbImage.clipsToBounds = YES;
+    _lyricsThumbImage.layer.cornerRadius = SGRRadiusCover;
+    _lyricsThumbImage.layer.cornerCurve = kCACornerCurveContinuous;
+    [_lyricsThumb addSubview:_lyricsThumbImage];
+    [_sheet addSubview:_lyricsThumb];
 
-    // Bottom info & controls
+    _lyricsStage = [UIView new];
+    _lyricsStage.alpha = 0;
+    _lyricsStage.hidden = YES;
+    [_sheet addSubview:_lyricsStage];
+
+    _karaokeView = [[SGRKaraokeView alloc] initWithFrame:CGRectZero];
+    _karaokeView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _karaokeView.keepsSing = YES;
+    _karaokeView.browsingBegan = ^(BOOL onward) {
+        SGRYouTubePlayerController *sc = weakSelf;
+        if (!sc) return;
+        if (onward) [sc setLyricsAlone:YES animated:YES];
+        else [sc wakeLyricsControls];
+    };
+    [_lyricsStage addSubview:_karaokeView];
+
+    _lyricsEmptyLabel = [UILabel new];
+    _lyricsEmptyLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    _lyricsEmptyLabel.textColor = SGRSecondary();
+    _lyricsEmptyLabel.textAlignment = NSTextAlignmentCenter;
+    _lyricsEmptyLabel.numberOfLines = 2;
+    _lyricsEmptyLabel.hidden = YES;
+    [_lyricsStage addSubview:_lyricsEmptyLabel];
+
+    // Information Row (Title + Tappable Artist/Channel + Action)
+    _infoRow = [UIView new];
+    [_sheet addSubview:_infoRow];
+
     _titleLabel = [SGMarqueeLabel new];
-    _titleLabel.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    _titleLabel.font = SGRFont(UIFontTextStyleTitle3, UIFontWeightBold, UIContentSizeCategoryExtraLarge);
     _titleLabel.textColor = SGRPrimary();
-    [_sheet addSubview:_titleLabel];
+    [_infoRow addSubview:_titleLabel];
 
+    _artistButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [_artistButton addTarget:self action:@selector(artistTapped) forControlEvents:UIControlEventTouchUpInside];
     _artistLabel = [SGMarqueeLabel new];
-    _artistLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    _artistLabel.font = SGRFont(UIFontTextStyleBody, UIFontWeightRegular, UIContentSizeCategoryExtraLarge);
     _artistLabel.textColor = SGRSecondary();
-    [_sheet addSubview:_artistLabel];
+    _artistLabel.userInteractionEnabled = NO;
+    [_artistButton addSubview:_artistLabel];
+    [_infoRow addSubview:_artistButton];
 
-    _scrubber = [UISlider new];
-    _scrubber.minimumTrackTintColor = UIColor.whiteColor;
-    _scrubber.maximumTrackTintColor = [UIColor colorWithWhite:1 alpha:0.25];
-    [_scrubber addTarget:self action:@selector(scrubberDown) forControlEvents:UIControlEventTouchDown];
-    [_scrubber addTarget:self action:@selector(scrubberChanged) forControlEvents:UIControlEventValueChanged];
-    [_scrubber addTarget:self action:@selector(scrubberUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-    [_sheet addSubview:_scrubber];
+    _infoActionBtn = [SGRYTGlyphButton buttonWithSymbol:@"text.badge.plus" pointSize:19 weight:UIImageSymbolWeightSemibold label:@"Add Current to Queue"];
+    _infoActionBtn.glyph.tintColor = SGRPrimary();
+    _infoActionBtn.onTap = ^{
+        SGYouTubeCandidate *cur = [SGYouTubeTransport shared].currentTrack;
+        if (cur) {
+            SGPlayFeedback(SGFeedbackAdd);
+            [[SGYouTubeTransport shared] addCandidateToQueue:cur];
+        }
+    };
+    [_infoRow addSubview:_infoActionBtn];
+
+    // Bottom Controls Block (Scrubber + Transport + Volume + Footer)
+    _controlsBlock = [UIView new];
+    [_sheet addSubview:_controlsBlock];
+
+    _scrubber = [SGRYTCapsuleScrubber new];
+    _scrubber.onScrubBegan = ^{
+        SGRYouTubePlayerController *sc = weakSelf;
+        if (!sc) return;
+        sc->_draggingScrubber = YES;
+        sc->_dismissPan.enabled = NO;
+        [sc cancelLyricsRest];
+    };
+    _scrubber.onScrubChanged = ^(double pos) {
+        SGRYouTubePlayerController *sc = weakSelf;
+        if (!sc) return;
+        [sc updateTimeLabelsAt:pos duration:sc->_scrubber.maximumValue];
+    };
+    _scrubber.onScrubEnded = ^(double pos) {
+        SGRYouTubePlayerController *sc = weakSelf;
+        if (!sc) return;
+        sc->_draggingScrubber = NO;
+        sc->_dismissPan.enabled = YES;
+        [[SGYouTubeTransport shared] seekToSeconds:pos];
+        [sc restartLyricsRestIfNeeded];
+    };
+    [_controlsBlock addSubview:_scrubber];
 
     _elapsedLabel = [UILabel new];
-    _elapsedLabel.font = SGRMonospacedDigitsFont([UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]);
+    _elapsedLabel.font = SGRMonospacedDigitsFont([UIFont systemFontOfSize:11 weight:UIFontWeightRegular]);
     _elapsedLabel.textColor = SGRSecondary();
-    [_sheet addSubview:_elapsedLabel];
+    [_controlsBlock addSubview:_elapsedLabel];
 
     _remainingLabel = [UILabel new];
-    _remainingLabel.font = SGRMonospacedDigitsFont([UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]);
+    _remainingLabel.font = SGRMonospacedDigitsFont([UIFont systemFontOfSize:11 weight:UIFontWeightRegular]);
     _remainingLabel.textColor = SGRSecondary();
     _remainingLabel.textAlignment = NSTextAlignmentRight;
-    [_sheet addSubview:_remainingLabel];
+    _remainingLabel.userInteractionEnabled = YES;
+    [_remainingLabel addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleRemainingMode)]];
+    [_controlsBlock addSubview:_remainingLabel];
 
-    _repeatBtn = makeWhiteSymbolButton(@"repeat.1", 18, @"Repeat One");
-    [_repeatBtn addTarget:self action:@selector(repeatTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_sheet addSubview:_repeatBtn];
+    // Transport Row (Exact PlayerControls.x sizes: 32pt skip, 44pt play, 20pt shuffle/repeat + 4pt dot)
+    _shuffleBtn = [SGRYTGlyphButton buttonWithSymbol:@"shuffle" pointSize:20 weight:UIImageSymbolWeightMedium label:@"Shuffle Queue"];
+    _shuffleBtn.alpha = _hideShuffle ? 0 : 1;
+    _shuffleBtn.userInteractionEnabled = !_hideShuffle;
+    _shuffleBtn.onTap = ^{ [weakSelf shuffleTapped]; };
+    [_controlsBlock addSubview:_shuffleBtn];
 
-    _prevBtn = makeWhiteSymbolButton(@"backward.fill", 24, @"Previous");
-    [_prevBtn addTarget:self action:@selector(prevTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_sheet addSubview:_prevBtn];
+    _prevBtn = [SGRYTGlyphButton buttonWithSymbol:@"backward.fill" pointSize:32 weight:UIImageSymbolWeightRegular label:@"Previous"];
+    _prevBtn.onTap = ^{ [weakSelf prevTapped]; };
+    [_controlsBlock addSubview:_prevBtn];
 
-    _playBtn = makeWhiteSymbolButton(@"pause.fill", 36, @"Play or Pause");
-    [_playBtn addTarget:self action:@selector(playTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_sheet addSubview:_playBtn];
+    _playBtn = [SGRYTGlyphButton buttonWithSymbol:@"pause.fill" pointSize:44 weight:UIImageSymbolWeightRegular label:@"Play or Pause"];
+    _playBtn.pressScale = 0.85;
+    _playBtn.onTap = ^{ [weakSelf playTapped]; };
+    [_controlsBlock addSubview:_playBtn];
 
-    _nextBtn = makeWhiteSymbolButton(@"forward.fill", 24, @"Next");
-    [_nextBtn addTarget:self action:@selector(nextTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_sheet addSubview:_nextBtn];
+    _nextBtn = [SGRYTGlyphButton buttonWithSymbol:@"forward.fill" pointSize:32 weight:UIImageSymbolWeightRegular label:@"Next"];
+    _nextBtn.onTap = ^{ [weakSelf nextTapped]; };
+    [_controlsBlock addSubview:_nextBtn];
 
-    _radioBtn = makeWhiteSymbolButton(@"infinity", 18, @"Autoplay Radio");
-    [_radioBtn addTarget:self action:@selector(radioTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_sheet addSubview:_radioBtn];
+    _repeatBtn = [SGRYTGlyphButton buttonWithSymbol:@"repeat" pointSize:20 weight:UIImageSymbolWeightMedium label:@"Repeat"];
+    _repeatBtn.alpha = _hideRepeat ? 0 : 1;
+    _repeatBtn.userInteractionEnabled = !_hideRepeat;
+    _repeatBtn.onTap = ^{ [weakSelf repeatTapped]; };
+    [_controlsBlock addSubview:_repeatBtn];
 
-    _footerLyricsBtn = makeWhiteSymbolButton(@"quote.bubble", 19, @"Lyrics");
-    [_footerLyricsBtn addTarget:self action:@selector(lyricsTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_sheet addSubview:_footerLyricsBtn];
+    _repeatDot = [UIView new];
+    _repeatDot.layer.cornerRadius = 2.0;
+    _repeatDot.userInteractionEnabled = NO;
+    _repeatDot.hidden = YES;
+    [_repeatBtn addSubview:_repeatDot];
 
-    _footerFullscreenBtn = makeWhiteSymbolButton(@"arrow.up.left.and.arrow.down.right", 18, @"Fullscreen Video");
-    [_footerFullscreenBtn addTarget:self action:@selector(fullscreenTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_sheet addSubview:_footerFullscreenBtn];
+    // System Volume Row (reuses real PlayerVolume.m SGRVolumeRow when SGRPlayerVolumeOn() is YES)
+    if (SGRPlayerVolumeOn()) {
+        _volumeRow = SGRPlayerMakeVolumeRow();
+        [_controlsBlock addSubview:_volumeRow];
+    }
 
-    _footerQueueBtn = makeWhiteSymbolButton(@"list.bullet", 19, @"Queue");
-    [_footerQueueBtn addTarget:self action:@selector(queueTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_sheet addSubview:_footerQueueBtn];
+    // Lowered 3-Glyph Footer Row (Exact PlayerFooter.x layout: 0.2 / 0.5 / 0.8 * w)
+    _footerRow = [UIView new];
+    [_sheet addSubview:_footerRow];
 
-    _queueBadge = [UILabel new];
-    _queueBadge.font = [UIFont systemFontOfSize:10 weight:UIFontWeightBold];
-    _queueBadge.textColor = UIColor.blackColor;
-    _queueBadge.backgroundColor = UIColor.whiteColor;
-    _queueBadge.textAlignment = NSTextAlignmentCenter;
-    _queueBadge.layer.cornerRadius = 7;
-    _queueBadge.clipsToBounds = YES;
-    _queueBadge.hidden = YES;
-    [_footerQueueBtn addSubview:_queueBadge];
+    _footerLyricsBtn = [SGRGlyphButton buttonWithSymbol:@"quote.bubble" pointSize:20 title:@"Lyrics"];
+    _footerLyricsBtn.glyph.tintColor = SGRSecondary();
+    if (SGRPlayerSpotifyIcons()) SGRPlayerEncoreGlyphIn(_footerLyricsBtn, @"lyrics");
+    _footerLyricsBtn.onTap = ^{ [weakSelf lyricsTapped]; };
+    [_footerRow addSubview:_footerLyricsBtn];
 
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDismissPan:)];
-    [_sheet addGestureRecognizer:pan];
+    _footerRouteWrap = [UIView new];
+    _footerRoutePicker = makeAirPlayRoutePicker();
+    [_footerRouteWrap addSubview:_footerRoutePicker];
+    _footerRouteGlyph = [[SGRGlyphView alloc] initWithSymbol:@"airplayaudio" pointSize:20 weight:UIImageSymbolWeightRegular];
+    _footerRouteGlyph.userInteractionEnabled = NO;
+    _footerRouteGlyph.isAccessibilityElement = NO;
+    _footerRouteGlyph.tintColor = SGRSecondary();
+    [_footerRouteWrap addSubview:_footerRouteGlyph];
+    [_footerRow addSubview:_footerRouteWrap];
 
-    __weak SGRYouTubePlayerController *weakSelf2 = self;
-    _observer = [NSNotificationCenter.defaultCenter addObserverForName:SGYouTubeTransportStateDidChangeNotification object:nil queue:nil
-                                                              usingBlock:^(NSNotification *note) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf2 syncUI]; });
+    _footerQueueBtn = [SGRGlyphButton buttonWithSymbol:@"list.bullet" pointSize:20 title:@"Queue"];
+    _footerQueueBtn.glyph.tintColor = SGRSecondary();
+    if (SGRPlayerSpotifyIcons()) SGRPlayerEncoreGlyphIn(_footerQueueBtn, @"queue");
+    _footerQueueBtn.onTap = ^{ [weakSelf queueTapped]; };
+    [_footerRow addSubview:_footerQueueBtn];
+
+    _dismissPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDismissPan:)];
+    _dismissPan.delegate = self;
+    [_sheet addGestureRecognizer:_dismissPan];
+
+    _lyricsWakeTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(wakeLyricsControls)];
+    _lyricsWakeTap.cancelsTouchesInView = NO;
+    _lyricsWakeTap.delegate = self;
+    _lyricsWakeTap.enabled = NO;
+    [_sheet addGestureRecognizer:_lyricsWakeTap];
+
+    _transportObs = [NSNotificationCenter.defaultCenter addObserverForName:SGYouTubeTransportStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf syncUI]; });
+    }];
+    _lyricsObs = [NSNotificationCenter.defaultCenter addObserverForName:SGKaraokeLinesKeptNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGRYouTubePlayerController *sc = weakSelf;
+            if (!sc) return;
+            NSString *playing = SGKaraokePlayingTrack();
+            if ([note.object isEqual:playing]) {
+                [sc refreshLyricsAvailability];
+            }
+        });
+    }];
+    _fluidObs = [NSNotificationCenter.defaultCenter addObserverForName:SGRFluidSettingsDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf applyBackgroundKindAnimated:YES]; });
+    }];
+    _routeObs = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf updateAccentColors]; });
     }];
 
-    _activeLyricRow = -1;
-    _displayMode = SGRYTPlayerDisplayVideo;
+    _lastMediaStage = SGRYTStageVideo;
+    _stageMode = SGRYTStageVideo;
     [SGYouTubeTransport shared].videoSurfaceVisible = YES;
     [self syncUI];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [SGYouTubeTransport shared].videoSurfaceVisible = (_displayMode == SGRYTPlayerDisplayVideo);
+    [SGYouTubeTransport shared].videoSurfaceVisible = (_stageMode == SGRYTStageVideo);
     if (!_displayLink) {
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
         [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
-}
-
-- (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];
+    [self restartLyricsRestIfNeeded];
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     if (!self.beingDismissed && self.presentingViewController) return;
+    [_lyricsRestTimer invalidate];
+    _lyricsRestTimer = nil;
     [_displayLink invalidate];
     _displayLink = nil;
     [SGYouTubeTransport shared].videoSurfaceVisible = NO;
 }
 
 - (void)dealloc {
+    [_lyricsRestTimer invalidate];
     [_displayLink invalidate];
-    if (_observer) [NSNotificationCenter.defaultCenter removeObserver:_observer];
+    if (_transportObs) [NSNotificationCenter.defaultCenter removeObserver:_transportObs];
+    if (_lyricsObs) [NSNotificationCenter.defaultCenter removeObserver:_lyricsObs];
+    if (_fluidObs) [NSNotificationCenter.defaultCenter removeObserver:_fluidObs];
+    if (_routeObs) [NSNotificationCenter.defaultCenter removeObserver:_routeObs];
 }
 
-- (void)dismissSelf {
-    [_displayLink invalidate];
-    _displayLink = nil;
-    [SGYouTubeTransport shared].videoSurfaceVisible = NO;
-    [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0
-                        options:UIViewAnimationOptionCurveEaseOut
-                     animations:^{
-        self->_sheet.transform = CGAffineTransformMakeTranslation(0, self.view.bounds.size.height);
-    } completion:^(BOOL finished) {
-        [self dismissViewControllerAnimated:NO completion:nil];
+#pragma mark - Background Field & Visualizer
+
+- (void)applyBackgroundKindAnimated:(BOOL)animated {
+    SGRPlayerBackgroundKind kind = SGRPlayerBackground();
+    _field.flows = (kind == SGRPlayerBackgroundColours);
+    _field.fluid = (kind >= SGRPlayerBackgroundFluid);
+    if (kind == SGRPlayerBackgroundVisualiser) {
+        if (!_visualiser) {
+            _visualiser = SGRPlayerVisualiserPreview();
+            [_sheet insertSubview:_visualiser aboveSubview:_field];
+            _visualiser.frame = _sheet.bounds;
+        }
+        _visualiser.hidden = NO;
+    } else {
+        _visualiser.hidden = YES;
+    }
+    BOOL paused = [[SGYouTubeTransport shared] isPaused];
+    _field.motionHeld = paused || (kind == SGRPlayerBackgroundVisualiser) || (_stageMode == SGRYTStageVideo);
+}
+
+#pragma mark - Accent Colors (Follow the Cover)
+
+- (UIColor *)activeAccentColor {
+    return (SGRPlayerFollowsCover() && _coverAccent) ? _coverAccent : SGRAccent();
+}
+
+- (void)updateAccentColors {
+    UIColor *accent = [self activeAccentColor];
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+
+    [_shuffleBtn.glyph setTintColor:xt.shuffleEnabled ? accent : SGRSecondary()];
+
+    BOOL repOn = xt.repeatMode != SGYouTubeRepeatOff;
+    [_repeatBtn setSymbol:(xt.repeatMode == SGYouTubeRepeatOne ? @"repeat.1" : @"repeat") animated:NO];
+    _repeatBtn.glyph.tintColor = repOn ? accent : SGRSecondary();
+    _repeatDot.backgroundColor = accent;
+    _repeatDot.hidden = !repOn;
+
+    BOOL lyricsOpen = (_stageMode == SGRYTStageLyrics);
+    [_footerLyricsBtn.glyph setSymbol:(lyricsOpen ? @"quote.bubble.fill" : @"quote.bubble") animated:(self.view.window != nil)];
+    _footerLyricsBtn.glyph.tintColor = lyricsOpen ? SGRPrimary() : SGRSecondary();
+    _footerRouteGlyph.tintColor = isExternalAudioRouteActive() ? accent : SGRSecondary();
+
+    BOOL autoplay = SGFlag(SGKeyYouTubeAutoplay, YES);
+    updateGlassPillButton(_pillRadio, @"infinity", @"Radio", autoplay ? accent : UIColor.whiteColor);
+}
+
+- (void)extractCoverAccent:(UIImage *)image forVideoID:(NSString *)vid {
+    if (!SGRPlayerFollowsCover() || !image || ([vid isEqualToString:_loadedColorVID] && _coverAccent)) return;
+    _loadedColorVID = [vid copy];
+    __weak SGRYouTubePlayerController *weakSelf = self;
+    [SGRPalette paletteForImage:image request:(SGRPaletteRequest){.flow = YES} completion:^(SGRPalette *palette) {
+        SGRYouTubePlayerController *sc = weakSelf;
+        if (!sc || ![sc->_loadedColorVID isEqualToString:vid]) return;
+        UIColor *best = nil;
+        CGFloat bestSat = -1;
+        for (UIColor *col in palette.flowColors) {
+            CGFloat h, s, v, a;
+            if ([col getHue:&h saturation:&s brightness:&v alpha:&a] && s > bestSat && s > 0.25 && v > 0.25) {
+                best = col;
+                bestSat = s;
+            }
+        }
+        sc->_coverAccent = best;
+        [sc updateAccentColors];
     }];
 }
 
-- (void)handleDismissPan:(UIPanGestureRecognizer *)pan {
-    CGPoint tr = [pan translationInView:self.view];
-    CGPoint vel = [pan velocityInView:self.view];
-    if (pan.state == UIGestureRecognizerStateChanged) {
-        CGFloat dy = tr.y < 0 ? tr.y * 0.15 : tr.y;
-        CGFloat prog = MAX(0, MIN(1, dy / 320.0));
-        _sheet.transform = CGAffineTransformMakeTranslation(0, dy);
-        _sheet.layer.cornerRadius = dy > 0 ? 44.0 * MAX(0.25, prog) : 0;
-    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
-        if (pan.state == UIGestureRecognizerStateEnded && (tr.y > 140 || vel.y > 900)) {
-            [self dismissSelf];
-        } else {
-            SGRAnimate(SGRMotionLayout, ^{
-                self->_sheet.transform = CGAffineTransformIdentity;
-                self->_sheet.layer.cornerRadius = 0;
-            }, nil);
-        }
-    }
+#pragma mark - Stage Transitions (Video <-> Cover <-> Real SGRKaraokeView Lyrics)
+
+- (void)switchToCoverMode {
+    [self setStageMode:SGRYTStageCover animated:YES];
 }
 
 - (void)switchToVideoMode {
-    [self setDisplayMode:SGRYTPlayerDisplayVideo animated:YES];
+    [self setStageMode:SGRYTStageVideo animated:YES];
 }
 
-- (void)setDisplayMode:(SGRYTPlayerDisplay)mode animated:(BOOL)animated {
-    _displayMode = mode;
-    [SGYouTubeTransport shared].videoSurfaceVisible = (mode == SGRYTPlayerDisplayVideo);
-    BOOL showVideo = (mode == SGRYTPlayerDisplayVideo);
-    BOOL showCover = (mode == SGRYTPlayerDisplayCover);
-    BOOL showLyrics = (mode == SGRYTPlayerDisplayLyrics);
-    if (showVideo) _videoSurface.hidden = NO;
-    if (showCover) _coverContainer.hidden = NO;
-    if (showLyrics) {
-        _lyricsContainer.hidden = NO;
-        [self loadLyricsIfNeeded];
+- (void)thumbCloseLyrics {
+    if (_stageMode == SGRYTStageLyrics && !_lyricsAlone) {
+        [self setStageMode:_lastMediaStage animated:YES];
     }
+}
+
+- (void)refreshLyricsAvailability {
+    NSString *track = SGKaraokePlayingTrack();
+    NSArray *lines = track ? SGKaraokeLinesForTrack(track) : nil;
+    BOOL looking = track && SGKaraokeLooking(track);
+    if (lines.count) {
+        _lyricsEmptyLabel.hidden = YES;
+        _footerLyricsBtn.enabled = YES;
+    } else if (_stageMode == SGRYTStageLyrics) {
+        _lyricsEmptyLabel.text = looking ? @"Searching lyrics…" : @"No lyrics found for this video.";
+        _lyricsEmptyLabel.hidden = NO;
+    } else {
+        _footerLyricsBtn.enabled = looking || (lines.count > 0) || !SGLyricsEnabled();
+    }
+}
+
+- (void)cancelLyricsRest {
+    [_lyricsRestTimer invalidate];
+    _lyricsRestTimer = nil;
+}
+
+- (void)restartLyricsRestIfNeeded {
+    [self cancelLyricsRest];
+    if (_stageMode != SGRYTStageLyrics || [[SGYouTubeTransport shared] isPaused]) return;
+    if (SGRLyricsHideMode() == SGRLyricsHideOff) return;
+    __weak SGRYouTubePlayerController *weakSelf = self;
+    _lyricsRestTimer = [NSTimer scheduledTimerWithTimeInterval:kLyricsRestSeconds repeats:NO block:^(NSTimer *timer) {
+        [weakSelf setLyricsAlone:YES animated:YES];
+    }];
+}
+
+- (void)wakeLyricsControls {
+    [self setLyricsAlone:NO animated:YES];
+    [self restartLyricsRestIfNeeded];
+}
+
+- (void)setLyricsAlone:(BOOL)alone animated:(BOOL)animated {
+    if (_stageMode != SGRYTStageLyrics) alone = NO;
+    if (_lyricsAlone == alone) return;
+    _lyricsAlone = alone;
+    _lyricsWakeTap.enabled = alone;
+    BOOL keepTitle = (SGRLyricsHideMode() == SGRLyricsHideControls);
+    CGFloat uiAlpha = alone ? 0.0 : 1.0;
+    CGFloat topAlpha = (alone && !keepTitle) ? 0.0 : 1.0;
+    _karaokeView.extrasHidden = alone;
+
     void (^apply)(void) = ^{
-        self->_videoSurface.alpha = showVideo ? 1 : 0;
-        self->_coverContainer.alpha = showCover ? 1 : 0;
-        self->_lyricsContainer.alpha = showLyrics ? 1 : 0;
+        self->_closeBtn.alpha = topAlpha;
+        self->_headerContext.alpha = topAlpha;
+        self->_moreBtn.alpha = topAlpha;
+        self->_lyricsThumb.alpha = topAlpha;
+        self->_infoRow.alpha = topAlpha;
+        self->_controlsBlock.alpha = uiAlpha;
+        self->_footerRow.alpha = uiAlpha;
+        [self layoutLyricsViewsForCurrentState];
+    };
+    if (animated && self.view.window) SGRAnimate(SGRMotionFade, apply, nil);
+    else apply();
+}
+
+- (void)setStageMode:(SGRYTStageMode)mode animated:(BOOL)animated {
+    if (mode != SGRYTStageLyrics) _lastMediaStage = mode;
+    _stageMode = mode;
+    [SGYouTubeTransport shared].videoSurfaceVisible = (mode == SGRYTStageVideo);
+    _field.motionHeld = [[SGYouTubeTransport shared] isPaused] || (SGRPlayerBackground() == SGRPlayerBackgroundVisualiser) || (mode == SGRYTStageVideo);
+
+    BOOL showVideo = (mode == SGRYTStageVideo);
+    BOOL showCover = (mode == SGRYTStageCover);
+    BOOL showLyrics = (mode == SGRYTStageLyrics);
+    if (!showLyrics) {
+        _lyricsAlone = NO;
+        _lyricsWakeTap.enabled = NO;
+        [self cancelLyricsRest];
+    } else {
+        NSString *track = SGKaraokePlayingTrack();
+        if (track && !SGKaraokeLinesForTrack(track) && !SGKaraokeLooking(track)) {
+            SGKaraokeRequestLyrics(track);
+        }
+        [self refreshLyricsAvailability];
+    }
+
+    if (showVideo) _videoWrap.hidden = NO;
+    if (showCover) _coverStage.hidden = NO;
+    if (showLyrics) {
+        _lyricsThumb.hidden = NO;
+        _lyricsStage.hidden = NO;
+    }
+
+    void (^apply)(void) = ^{
+        self->_videoWrap.alpha = showVideo ? 1.0 : 0.0;
+        self->_coverStage.alpha = showCover ? 1.0 : 0.0;
+        self->_lyricsThumb.alpha = showLyrics ? 1.0 : 0.0;
+        self->_lyricsStage.alpha = showLyrics ? 1.0 : 0.0;
+        self->_closeBtn.alpha = 1.0;
+        self->_headerContext.alpha = 1.0;
+        self->_moreBtn.alpha = 1.0;
+        self->_infoRow.alpha = 1.0;
+        self->_controlsBlock.alpha = 1.0;
+        self->_footerRow.alpha = 1.0;
+        [self layoutStageAndInfo];
     };
     void (^done)(BOOL) = ^(BOOL finished) {
-        self->_videoSurface.hidden = !showVideo;
-        self->_coverContainer.hidden = !showCover;
-        self->_lyricsContainer.hidden = !showLyrics;
+        self->_videoWrap.hidden = (self->_stageMode != SGRYTStageVideo);
+        self->_coverStage.hidden = (self->_stageMode != SGRYTStageCover);
+        self->_lyricsThumb.hidden = (self->_stageMode != SGRYTStageLyrics);
+        self->_lyricsStage.hidden = (self->_stageMode != SGRYTStageLyrics);
     };
+
     if (animated && self.view.window) {
-        SGRAnimate(SGRMotionFade, apply, done);
+        SGRAnimate(SGRMotionLayout, apply, done);
     } else {
         apply();
         done(YES);
     }
-    [self syncUI];
+    [self updateAccentColors];
+    if (showLyrics) [self restartLyricsRestIfNeeded];
 }
+
+#pragma mark - Cover Gestures (Hold 2x, Double-Tap Gestures, Swipe Skip)
+
+- (void)handleCoverHold:(UILongPressGestureRecognizer *)gr {
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    if (!xt.active) return;
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        _holding2x = YES;
+        _rateBefore2x = xt.playbackRate;
+        xt.playbackRate = 2.0f;
+        SGPlayFeedback(SGFeedbackGrab);
+        SGRAnimate(SGRMotionPress, ^{
+            self->_hold2xBadge.alpha = 1.0;
+            self->_hold2xBadge.transform = CGAffineTransformIdentity;
+        }, nil);
+    } else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+        if (!_holding2x) return;
+        _holding2x = NO;
+        xt.playbackRate = (_rateBefore2x > 0.45f && _rateBefore2x < 1.95f) ? _rateBefore2x : 1.0f;
+        SGPlayFeedback(SGFeedbackRelease);
+        SGRAnimate(SGRMotionExit, ^{
+            self->_hold2xBadge.alpha = 0.0;
+            self->_hold2xBadge.transform = CGAffineTransformMakeScale(0.92, 0.92);
+        }, nil);
+    }
+}
+
+- (void)handleCoverDoubleTap:(UITapGestureRecognizer *)gr {
+    if (!SGEnabled(SGKeyGestures)) return;
+    CGPoint pt = [gr locationInView:_coverArtwork];
+    NSInteger cell = SGGestureCellAt(pt, _coverArtwork.bounds.size);
+    NSArray<NSNumber *> *zones = SGGestureZones();
+    if (cell < 0 || cell >= (NSInteger)zones.count) return;
+    SGGestureAction action = (SGGestureAction)zones[(NSUInteger)cell].integerValue;
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    double cur = [xt currentTimeSeconds];
+    double step = SGGestureStep();
+    switch (action) {
+        case SGGestureSeekBack:
+            SGPlayFeedback(SGFeedbackSkip);
+            [xt seekToSeconds:MAX(0, cur - step)];
+            break;
+        case SGGestureSeekForward:
+            SGPlayFeedback(SGFeedbackSkip);
+            [xt seekToSeconds:cur + step];
+            break;
+        case SGGesturePlayPause:
+            [self playTapped];
+            break;
+        case SGGestureNextTrack:
+            [self nextTapped];
+            break;
+        case SGGesturePreviousTrack:
+            [self prevTapped];
+            break;
+        case SGGestureShuffle:
+            [self shuffleTapped];
+            break;
+        case SGGestureRepeat:
+            [self repeatTapped];
+            break;
+        case SGGestureNothing:
+        default:
+            break;
+    }
+}
+
+#pragma mark - ⋯ Menu (Exact PlayerMenu.m Match)
 
 - (UIMenu *)buildMoreMenu {
     SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
+
+    // Quick row: Share / Artist / Search
+    __weak SGRYouTubePlayerController *weakSelf = self;
+    NSString *parsedTitle = nil, *parsedArtist = nil;
+    SGYouTubeParseTitleAndArtist(xt.currentTrack.title ?: @"YouTube", xt.currentTrack.channelName ?: @"YouTube", &parsedTitle, &parsedArtist);
+
+    UIAction *shareAct = [UIAction actionWithTitle:@"Share" image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil handler:^(UIAction *action) {
+        NSString *vid = xt.currentTrack.videoID;
+        if (!vid.length) return;
+        NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://youtu.be/%@", vid]];
+        UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[u] applicationActivities:nil];
+        SGPresentDark(av);
+        [weakSelf presentViewController:av animated:YES completion:nil];
+    }];
+    UIAction *artistAct = [UIAction actionWithTitle:[NSString stringWithFormat:@"More by %@", parsedArtist ?: @"Channel"]
+                                              image:[UIImage systemImageNamed:@"music.mic"]
+                                         identifier:nil
+                                            handler:^(UIAction *action) {
+        SGRPresentYouTubeSearchQuery(weakSelf, parsedArtist);
+    }];
+    UIAction *searchAct = [UIAction actionWithTitle:@"Search YouTube…"
+                                              image:[UIImage systemImageNamed:@"magnifyingglass"]
+                                         identifier:nil
+                                            handler:^(UIAction *action) {
+        SGRPresentYouTubeSearch(weakSelf);
+    }];
+    [children addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[shareAct, artistAct, searchAct]]];
+
+    // Vitrine Speed, Pitch & Reverb popover
+    NSMutableArray<NSString *> *spParts = [NSMutableArray array];
+    if (fabs(xt.playbackRate - 1.0f) >= 0.01f) [spParts addObject:ytSpeedLabelText(xt.playbackRate)];
+    if (SGPlayerReverb() > 0) [spParts addObject:[NSString stringWithFormat:@"Reverb %.0f%%", SGPlayerReverb()]];
+    UIAction *soundAct = [UIAction actionWithTitle:@"Speed, Pitch & Reverb" image:[UIImage systemImageNamed:@"slider.horizontal.3"] identifier:nil handler:^(UIAction *action) {
+        SGRYouTubePlayerController *sc = weakSelf;
+        if (sc) SGPlayerShowSpeedPitchPanel(sc->_moreBtn);
+    }];
+    soundAct.subtitle = spParts.count ? [spParts componentsJoinedByString:@", "] : @"Normal";
+    [children addObject:soundAct];
+
+    // Vitrine Background Switcher (live without restart)
+    SGRPlayerBackgroundKind curBg = SGRPlayerBackground();
+    NSArray<NSArray *> *bgs = @[
+        @[@(SGRPlayerBackgroundFluid), @"Show Fluid Artwork", @"drop"],
+        @[@(SGRPlayerBackgroundVisualiser), @"Show Visualizer", @"waveform"],
+        @[@(SGRPlayerBackgroundColours), @"Show Colors", @"paintpalette"],
+        @[@(SGRPlayerBackgroundStill), @"Show Still Cover", @"photo"],
+    ];
+    NSMutableArray<UIAction *> *bgItems = [NSMutableArray array];
+    for (NSArray *bg in bgs) {
+        SGRPlayerBackgroundKind k = [bg[0] integerValue];
+        if (k == curBg) continue;
+        [bgItems addObject:[UIAction actionWithTitle:bg[1] image:[UIImage systemImageNamed:bg[2]] identifier:nil handler:^(UIAction *action) {
+            SGSetInt(SGRKeyPlayerBackground, k);
+            [weakSelf applyBackgroundKindAnimated:YES];
+            SGRYouTubePlayerController *sc = weakSelf;
+            if (sc) sc->_moreBtn.menu = [sc buildMoreMenu];
+        }]];
+    }
+    if (bgItems.count) {
+        [children addObject:[UIMenu menuWithTitle:@"Background" image:[UIImage systemImageNamed:@"sparkles"] identifier:nil options:0 children:bgItems]];
+    }
+
+    // Real Lyrics Source panel (matches PlayerMenu.m)
+    NSString *track = SGKaraokePlayingTrack();
+    if (track.length) {
+        UIAction *lsAct = [UIAction actionWithTitle:@"Lyrics Source" image:[UIImage systemImageNamed:@"quote.bubble"] identifier:nil handler:^(UIAction *action) {
+            SGRYouTubePlayerController *sc = weakSelf;
+            if (sc) SGRPlayerPresentLyricsSourcePanel(sc->_moreBtn);
+        }];
+        lsAct.subtitle = SGLyricsCreditFor(track);
+        [children addObject:lsAct];
+    }
+
+    // Video Quality
     NSMutableArray<UIAction *> *qActions = [NSMutableArray array];
     NSArray<NSNumber *> *heights = xt.availableHeights.count ? xt.availableHeights : @[@480, @720, @1080];
     for (NSNumber *h in heights) {
@@ -784,33 +1578,50 @@ static __weak SGRYouTubePlayerController *sg_fullPlayer;
         if (xt.activeHeight == val) a.state = UIMenuElementStateOn;
         [qActions addObject:a];
     }
-    UIMenu *qMenu = [UIMenu menuWithTitle:@"Video Quality" image:[UIImage systemImageNamed:@"sparkles.tv"] identifier:nil options:0 children:qActions];
+    [children addObject:[UIMenu menuWithTitle:@"Video Quality" image:[UIImage systemImageNamed:@"sparkles.tv"] identifier:nil options:0 children:qActions]];
 
-    NSMutableArray<UIAction *> *sActions = [NSMutableArray array];
-    for (NSNumber *sp in @[@0.75, @1.0, @1.25, @1.5]) {
-        float rate = sp.floatValue;
-        UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:@"%.2g×", rate] image:nil identifier:nil handler:^(UIAction *action) {
-            xt.playbackRate = rate;
-        }];
-        if (fabsf(xt.playbackRate - rate) < 0.02f) a.state = UIMenuElementStateOn;
-        [sActions addObject:a];
+    // Sleep Timer
+    SGSleepTimerMode stMode = SGSleepTimerCurrentMode();
+    NSMutableArray<UIAction *> *stItems = [NSMutableArray arrayWithObjects:
+        [UIAction actionWithTitle:@"15 minutes" image:nil identifier:nil handler:^(UIAction *a) { SGSetSleepTimer(SGSleepTimerAtTime, 15 * 60); }],
+        [UIAction actionWithTitle:@"30 minutes" image:nil identifier:nil handler:^(UIAction *a) { SGSetSleepTimer(SGSleepTimerAtTime, 30 * 60); }],
+        [UIAction actionWithTitle:@"1 hour" image:nil identifier:nil handler:^(UIAction *a) { SGSetSleepTimer(SGSleepTimerAtTime, 60 * 60); }],
+        [UIAction actionWithTitle:@"End of track" image:nil identifier:nil handler:^(UIAction *a) { SGSetSleepTimer(SGSleepTimerEndOfTrack, 0); }],
+        nil];
+    if (stMode != SGSleepTimerOff) {
+        UIAction *offAct = [UIAction actionWithTitle:@"Turn Off Sleep Timer" image:nil identifier:nil handler:^(UIAction *a) { SGSetSleepTimer(SGSleepTimerOff, 0); }];
+        offAct.attributes = UIMenuElementAttributesDestructive;
+        [stItems addObject:offAct];
     }
-    UIMenu *sMenu = [UIMenu menuWithTitle:@"Playback Speed" image:[UIImage systemImageNamed:@"speedometer"] identifier:nil options:0 children:sActions];
+    UIMenu *stMenu = [UIMenu menuWithTitle:@"Sleep Timer" image:[UIImage systemImageNamed:@"moon.zzz"] identifier:nil options:0 children:stItems];
+    [children addObject:stMenu];
 
-    UIAction *queueAct = [UIAction actionWithTitle:@"Up Next & Radio…" image:[UIImage systemImageNamed:@"list.bullet"] identifier:nil handler:^(UIAction *action) {
-        SGRPresentYouTubeQueueSheet(self);
-    }];
-    UIAction *searchAct = [UIAction actionWithTitle:@"Search YouTube…" image:[UIImage systemImageNamed:@"magnifyingglass"] identifier:nil handler:^(UIAction *action) {
-        SGRPresentYouTubeSearch(self);
-    }];
     UIAction *stopAct = [UIAction actionWithTitle:@"Stop YouTube Playback" image:[UIImage systemImageNamed:@"xmark.circle"] identifier:nil handler:^(UIAction *action) {
         [xt stop];
-        [self dismissSelf];
+        [weakSelf dismissSelf];
     }];
     stopAct.attributes = UIMenuElementAttributesDestructive;
+    [children addObject:stopAct];
 
-    return [UIMenu menuWithTitle:xt.currentTrack.title ?: @"YouTube" children:@[qMenu, sMenu, queueAct, searchAct, stopAct]];
+    return [UIMenu menuWithTitle:parsedTitle ?: @"YouTube" children:children];
 }
+
+- (UIMenu *)buildSpeedQuickMenu {
+    SGYouTubeTransport *xt = [SGYouTubeTransport shared];
+    NSMutableArray<UIAction *> *items = [NSMutableArray array];
+    for (NSNumber *sp in @[@0.75, @1.0, @1.25, @1.5, @2.0]) {
+        double r = sp.doubleValue;
+        UIAction *a = [UIAction actionWithTitle:ytSpeedLabelText(r) image:nil identifier:nil handler:^(UIAction *action) {
+            SGSetPlayerSpeed(r);
+            xt.playbackRate = (float)r;
+        }];
+        if (fabs(xt.playbackRate - r) < 0.03) a.state = UIMenuElementStateOn;
+        [items addObject:a];
+    }
+    return [UIMenu menuWithTitle:@"Playback Speed" children:items];
+}
+
+#pragma mark - Actions & Sync
 
 - (void)syncUI {
     SGYouTubeTransport *xt = [SGYouTubeTransport shared];
@@ -819,59 +1630,66 @@ static __weak SGRYouTubePlayerController *sg_fullPlayer;
         return;
     }
     SGYouTubeCandidate *c = xt.currentTrack;
-    _titleLabel.text = c.title ?: @"YouTube";
-    _artistLabel.text = c.channelName ?: @"YouTube";
-    _lyricsTrackTitle.text = c.title ?: @"YouTube";
-    _headerBadge.text = xt.radioQueue.count ? @"YouTube · Radio" : @"YouTube";
+    NSString *cleanTitle = nil, *cleanArtist = nil;
+    SGYouTubeParseTitleAndArtist(c.title ?: @"YouTube", c.channelName ?: @"YouTube", &cleanTitle, &cleanArtist);
+    _titleLabel.text = cleanTitle;
+    _artistLabel.text = cleanArtist;
+    _headerContext.text = xt.radioQueue.count ? @"Playing from YouTube Radio" : @"YouTube";
 
-    if (c.videoID.length && ![_loadedArtVID isEqualToString:c.videoID]) {
+    if (xt.artworkImage) {
+        _coverArtwork.image = xt.artworkImage;
+        _lyricsThumbImage.image = xt.artworkImage;
+        [_field setArtwork:xt.artworkImage identity:c.videoID animated:YES];
+        [self extractCoverAccent:xt.artworkImage forVideoID:c.videoID];
         _loadedArtVID = [c.videoID copy];
-        ytLoadThumbInto(_coverArtwork, c.thumbnailURL, c.videoID);
-        ytLoadThumbInto(_lyricsMiniThumb, c.thumbnailURL, c.videoID);
-        NSString *vid = c.videoID;
+    } else if (c.videoID.length && ![_loadedArtVID isEqualToString:c.videoID]) {
+        _loadedArtVID = [c.videoID copy];
+        NSString *vid = [c.videoID copy];
         __weak SGRYouTubePlayerController *weakSelf = self;
-        [[NSURLSession.sharedSession dataTaskWithURL:c.thumbnailURL completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-            if (!data.length) return;
-            UIImage *img = [UIImage imageWithData:data];
-            if (!img) return;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                SGRYouTubePlayerController *sc = weakSelf;
-                if (!sc || ![sc->_loadedArtVID isEqualToString:vid]) return;
-                [sc->_field setArtwork:img identity:vid animated:YES];
-            });
-        }] resume];
-        if (_displayMode == SGRYTPlayerDisplayLyrics) [self loadLyricsIfNeeded];
+        SGYouTubeFetchBestArtwork(vid, c.thumbnailURL, ^(UIImage *img) {
+            SGRYouTubePlayerController *sc = weakSelf;
+            if (!sc || ![sc->_loadedArtVID isEqualToString:vid] || !img) return;
+            sc->_coverArtwork.image = img;
+            sc->_lyricsThumbImage.image = img;
+            [sc->_field setArtwork:img identity:vid animated:YES];
+            [sc extractCoverAccent:img forVideoID:vid];
+        });
     }
 
     [_videoSurface refreshState];
     _moreBtn.menu = [self buildMoreMenu];
+    _pillSpeed.menu = [self buildSpeedQuickMenu];
+    updateGlassPillButton(_pillSpeed, @"speedometer", ytSpeedLabelText(xt.playbackRate), UIColor.whiteColor);
+    [_videoPillsBar setNeedsLayout];
 
     BOOL paused = [xt isPaused];
-    _field.motionHeld = paused;
-    updateSymbolButton(_playBtn, paused ? @"play.fill" : @"pause.fill", 36, UIColor.whiteColor);
+    _field.motionHeld = paused || (SGRPlayerBackground() == SGRPlayerBackgroundVisualiser) || (_stageMode == SGRYTStageVideo);
+    [_playBtn setSymbol:(paused ? @"play.fill" : @"pause.fill") animated:(self.view.window != nil)];
 
-    UIColor *accent = SGRAccentColor() ?: UIColor.systemGreenColor;
-    updateSymbolButton(_repeatBtn, @"repeat.1", 18, xt.repeatOne ? accent : [UIColor colorWithWhite:1 alpha:0.6]);
-    BOOL autoplay = SGFlag(SGKeyYouTubeAutoplay, YES);
-    updateSymbolButton(_radioBtn, @"infinity", 18, autoplay ? accent : [UIColor colorWithWhite:1 alpha:0.6]);
-    updateSymbolButton(_footerLyricsBtn, (_displayMode == SGRYTPlayerDisplayLyrics) ? @"quote.bubble.fill" : @"quote.bubble",
-                       19, (_displayMode == SGRYTPlayerDisplayLyrics) ? accent : UIColor.whiteColor);
-
-    NSUInteger qCount = xt.userQueue.count;
-    _queueBadge.hidden = (qCount == 0);
-    if (qCount > 0) _queueBadge.text = [NSString stringWithFormat:@"%lu", (unsigned long)MIN(qCount, 99)];
+    if (paused && _lyricsRestTimer) [self cancelLyricsRest];
+    else if (!paused && _stageMode == SGRYTStageLyrics && !_lyricsAlone && !_lyricsRestTimer) [self restartLyricsRestIfNeeded];
 
     BOOL wantShrink = paused && !SGRReduceMotion();
     if (wantShrink != _coverPausedScale) {
         _coverPausedScale = wantShrink;
-        CGAffineTransform t = wantShrink ? CGAffineTransformMakeScale(0.86, 0.86) : CGAffineTransformIdentity;
+        CGAffineTransform t = wantShrink ? CGAffineTransformMakeScale(kPausedScale, kPausedScale) : CGAffineTransformIdentity;
         SGRAnimate(SGRMotionLayout, ^{
             self->_coverArtwork.transform = t;
-            SGRShadowPlateIn(self->_coverContainer, kPlayerGlassKey).transform = t;
+            SGRShadowPlateIn(self->_coverStage, kShadowPlateKey).transform = t;
         }, nil);
     }
+
+    [self updateAccentColors];
+    [self refreshLyricsAvailability];
     [self tick];
     [self.view setNeedsLayout];
+}
+
+- (void)updateTimeLabelsAt:(double)pos duration:(double)dur {
+    _elapsedLabel.text = ytFormatMMSS(pos);
+    _remainingLabel.text = _showTotalDuration
+        ? ytFormatMMSS(dur)
+        : [@"-" stringByAppendingString:ytFormatMMSS(MAX(0.0, dur - pos))];
 }
 
 - (void)tick {
@@ -880,237 +1698,436 @@ static __weak SGRYouTubePlayerController *sg_fullPlayer;
     double dur = [xt durationSeconds];
     double pos = [xt currentTimeSeconds];
     if (!_draggingScrubber) {
-        _scrubber.maximumValue = MAX(1.0, (float)dur);
-        _scrubber.value = (float)MIN(dur, MAX(0.0, pos));
-        _elapsedLabel.text = ytFormatMMSS(pos);
-        _remainingLabel.text = [@"-" stringByAppendingString:ytFormatMMSS(MAX(0.0, dur - pos))];
-    }
-    if (_displayMode == SGRYTPlayerDisplayLyrics && _lyricLines.count) {
-        NSInteger ms = (NSInteger)llround(pos * 1000.0);
-        NSInteger activeIdx = SGKaraokeLeadLine(_lyricLines, ms);
-        if (activeIdx != _activeLyricRow) {
-            _activeLyricRow = activeIdx;
-            [_lyricsTable reloadData];
-            if (activeIdx >= 0 && activeIdx < (NSInteger)_lyricLines.count) {
-                [_lyricsTable scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:activeIdx inSection:0]
-                                    atScrollPosition:UITableViewScrollPositionMiddle
-                                            animated:YES];
-            }
-        }
+        _scrubber.maximumValue = MAX(1.0, dur);
+        _scrubber.value = pos;
+        [self updateTimeLabelsAt:pos duration:dur];
     }
 }
 
-#pragma mark - Independent Lyrics Waterfall (LRCLIB / NetEase / KuGou / QQMusic / Genius)
-
-- (void)loadLyricsIfNeeded {
+- (void)toggleRemainingMode {
+    _showTotalDuration = !_showTotalDuration;
     SGYouTubeTransport *xt = [SGYouTubeTransport shared];
-    NSString *vid = xt.currentTrack.videoID;
-    if (!vid.length || ([_lyricsLoadedVID isEqualToString:vid] && (_lyricLines.count || _plainLyricLines.count || _lyricsLoading))) return;
-
-    _lyricsLoadedVID = [vid copy];
-    _lyricLines = nil;
-    _plainLyricLines = nil;
-    _lyricProvider = nil;
-    _activeLyricRow = -1;
-    _lyricsLoading = YES;
-    _lyricsStatusLabel.text = @"Searching lyrics…";
-    _lyricsStatusLabel.hidden = NO;
-    [_lyricsTable reloadData];
-
-    NSString *cleanTitle = SGYouTubeCleanQueryTitle(xt.currentTrack.title ?: @"");
-    NSString *artist = xt.currentTrack.channelName ?: @"";
-    NSInteger sec = (NSInteger)llround([xt durationSeconds]);
-
-    SGLyricsQuery *q = [SGLyricsQuery new];
-    q.trackID = [@"yt_" stringByAppendingString:vid];
-    q.title = cleanTitle.length ? cleanTitle : (xt.currentTrack.title ?: @"");
-    q.artist = artist;
-    q.seconds = sec;
-
-    NSMutableArray<SGLyricsProvider *> *providers = [NSMutableArray array];
-    NSArray<NSString *> *order = SGLyricsOrder();
-    for (NSString *k in order) {
-        SGLyricsProvider *p = SGLyricsProviderFor(k);
-        if (p && p.needsName && p.ask) [providers addObject:p];
-    }
-    SGLyricsProvider *genius = SGLyricsProviderFor(@"genius");
-    if (genius && ![providers containsObject:genius] && genius.ask) [providers addObject:genius];
-
-    [self askProviders:providers index:0 query:q videoID:vid bestResult:nil];
+    [self updateTimeLabelsAt:[xt currentTimeSeconds] duration:[xt durationSeconds]];
 }
 
-- (void)askProviders:(NSArray<SGLyricsProvider *> *)providers index:(NSUInteger)idx
-               query:(SGLyricsQuery *)q videoID:(NSString *)vid bestResult:(SGLyricsResult *)best {
-    if (![vid isEqualToString:_lyricsLoadedVID]) return;
-    if (idx >= providers.count || (best && best.synced)) {
-        _lyricsLoading = NO;
-        if (best.karaokeLines.count) {
-            _lyricLines = best.karaokeLines;
-            _lyricProvider = best.provider;
-            _lyricsStatusLabel.hidden = YES;
-        } else if (best.texts.count) {
-            _plainLyricLines = best.texts;
-            _lyricProvider = best.provider;
-            _lyricsStatusLabel.hidden = YES;
-        } else {
-            _lyricsStatusLabel.text = @"No lyrics found for this YouTube video.";
-            _lyricsStatusLabel.hidden = NO;
-        }
-        [_lyricsTable reloadData];
-        return;
-    }
-
-    SGLyricsProvider *p = providers[idx];
-    __weak SGRYouTubePlayerController *weakSelf = self;
-    p.ask(q, ^(SGLyricsResult *res) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            SGRYouTubePlayerController *sc = weakSelf;
-            if (!sc || ![vid isEqualToString:sc->_lyricsLoadedVID]) return;
-            SGLyricsResult *nextBest = best;
-            if (res && (res.karaokeLines.count || res.texts.count)) {
-                if (!nextBest || (res.wordTimed && !nextBest.wordTimed) || (res.synced && !nextBest.synced)) {
-                    nextBest = res;
-                }
-            }
-            [sc askProviders:providers index:idx + 1 query:q videoID:vid bestResult:nextBest];
-        });
-    });
+- (void)playTapped {
+    BOOL wasPaused = [[SGYouTubeTransport shared] isPaused];
+    SGPlayFeedback(wasPaused ? SGFeedbackPlay : SGFeedbackPause);
+    [[SGYouTubeTransport shared] togglePlayPause];
 }
 
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return _lyricLines.count ? _lyricLines.count : _plainLyricLines.count;
+- (void)prevTapped {
+    SGPlayFeedback(SGFeedbackSkip);
+    [[SGYouTubeTransport shared] skipPrevious];
 }
 
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    SGRYTLyricsRowCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ytLyric"];
-    if (!cell) {
-        cell = [[SGRYTLyricsRowCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"ytLyric"];
-        cell.backgroundColor = UIColor.clearColor;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.numberOfLines = 0;
-    }
-    if (_lyricLines.count) {
-        SGKaraokeLine *line = _lyricLines[indexPath.row];
-        BOOL active = (indexPath.row == _activeLyricRow);
-        cell.textLabel.text = SGKaraokeLineText(line) ?: @"♪";
-        cell.textLabel.font = [UIFont systemFontOfSize:(active ? 22 : 19) weight:(active ? UIFontWeightBold : UIFontWeightSemibold)];
-        cell.textLabel.textColor = active ? UIColor.whiteColor : [UIColor colorWithWhite:1 alpha:0.42];
-    } else {
-        cell.textLabel.text = _plainLyricLines[indexPath.row];
-        cell.textLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
-        cell.textLabel.textColor = [UIColor colorWithWhite:1 alpha:0.86];
-    }
-    return cell;
+- (void)nextTapped {
+    SGPlayFeedback(SGFeedbackSkip);
+    [[SGYouTubeTransport shared] skipNext];
 }
 
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (_lyricLines.count && indexPath.row < (NSInteger)_lyricLines.count) {
-        SGKaraokeLine *line = _lyricLines[indexPath.row];
-        if (line.start > 0 || line.timing != SGKaraokeTimingNone) {
-            [[SGYouTubeTransport shared] seekToSeconds:(double)line.start / 1000.0];
-        }
-    }
+- (void)shuffleTapped {
+    SGPlayFeedback(SGFeedbackToggle);
+    [[SGYouTubeTransport shared] toggleShuffle];
 }
 
-#pragma mark - Button Actions
+- (void)repeatTapped {
+    SGPlayFeedback(SGFeedbackToggle);
+    [[SGYouTubeTransport shared] cycleRepeatMode];
+}
 
-- (void)playTapped { [[SGYouTubeTransport shared] togglePlayPause]; }
-- (void)prevTapped { [[SGYouTubeTransport shared] skipPrevious]; }
-- (void)nextTapped { [[SGYouTubeTransport shared] skipNext]; }
-- (void)repeatTapped { [[SGYouTubeTransport shared] toggleRepeatOne]; }
 - (void)radioTapped {
+    SGPlayFeedback(SGFeedbackToggle);
     BOOL next = !SGFlag(SGKeyYouTubeAutoplay, YES);
     [NSUserDefaults.standardUserDefaults setBool:next forKey:SGKeyYouTubeAutoplay];
     SGPrefsChanged();
     [self syncUI];
 }
+
 - (void)lyricsTapped {
-    [self setDisplayMode:(_displayMode == SGRYTPlayerDisplayLyrics ? SGRYTPlayerDisplayVideo : SGRYTPlayerDisplayLyrics) animated:YES];
-}
-- (void)fullscreenTapped { SGRShowLandscapeMV(YES); }
-- (void)queueTapped { SGRPresentYouTubeQueueSheet(self); }
-
-- (void)scrubberDown { _draggingScrubber = YES; }
-- (void)scrubberChanged {
-    double pos = _scrubber.value;
-    double dur = _scrubber.maximumValue;
-    _elapsedLabel.text = ytFormatMMSS(pos);
-    _remainingLabel.text = [@"-" stringByAppendingString:ytFormatMMSS(MAX(0.0, dur - pos))];
-}
-- (void)scrubberUp {
-    _draggingScrubber = NO;
-    [[SGYouTubeTransport shared] seekToSeconds:_scrubber.value];
+    SGPlayFeedback(SGFeedbackToggle);
+    [self setStageMode:(_stageMode == SGRYTStageLyrics ? _lastMediaStage : SGRYTStageLyrics) animated:YES];
 }
 
-#pragma mark - Layout
+- (void)queueTapped {
+    SGRPresentYouTubeQueueSheet(self);
+}
+
+- (void)artistTapped {
+    NSString *title = nil, *artist = nil;
+    SGYouTubeCandidate *c = [SGYouTubeTransport shared].currentTrack;
+    SGYouTubeParseTitleAndArtist(c.title ?: @"", c.channelName ?: @"", &title, &artist);
+    if (artist.length) SGRPresentYouTubeSearchQuery(self, artist);
+}
+
+#pragma mark - Gestures & Interactive Dismiss
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    if (gestureRecognizer == _dismissPan) {
+        if ([touch.view isKindOfClass:UIControl.class]) return NO;
+        if (_scrubber.isScrubbing) return NO;
+        if (_stageMode == SGRYTStageLyrics) {
+            CGPoint pt = [touch locationInView:_lyricsStage];
+            if (CGRectContainsPoint(_lyricsStage.bounds, pt)) return NO;
+        }
+    }
+    if (gestureRecognizer == _lyricsWakeTap) {
+        if ([touch.view isKindOfClass:UIControl.class]) return NO;
+        if (_stageMode == SGRYTStageLyrics && [_karaokeView tapSeeksAt:[touch locationInView:_karaokeView]]) return NO;
+    }
+    return YES;
+}
+
+- (void)dismissSelf {
+    if (_presenting) return;
+    [_lyricsRestTimer invalidate];
+    _lyricsRestTimer = nil;
+    [_displayLink invalidate];
+    _displayLink = nil;
+    [SGYouTubeTransport shared].videoSurfaceVisible = NO;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)handleDismissPan:(UIPanGestureRecognizer *)pan {
+    CGPoint tr = [pan translationInView:self.view];
+    CGPoint vel = [pan velocityInView:self.view];
+    CGFloat fullRadius = deviceScreenRadius();
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        CGFloat dy = tr.y < 0 ? tr.y * 0.12 : tr.y;
+        CGFloat prog = MAX(0.0, MIN(1.0, dy / 340.0));
+        CGFloat s = 1.0 - prog * 0.06;
+        _sheet.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(s, s), CGAffineTransformMakeTranslation(0, dy));
+        _sheet.layer.cornerRadius = dy > 4 ? fullRadius * MAX(0.35, prog) : 0;
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        if (pan.state == UIGestureRecognizerStateEnded && (tr.y > 130.0 || vel.y > 850.0)) {
+            [self dismissSelf];
+        } else {
+            SGRAnimate(SGRMotionLayout, ^{
+                self->_sheet.transform = CGAffineTransformIdentity;
+                self->_sheet.layer.cornerRadius = 0;
+            }, nil);
+        }
+    }
+}
+
+#pragma mark - Apple Music Card Morph Presentation Animator
+
+- (id<UIViewControllerAnimatedTransitioning>)animationControllerForPresentedController:(UIViewController *)presented
+                                                                  presentingController:(UIViewController *)presenting
+                                                                      sourceController:(UIViewController *)source {
+    _presenting = YES;
+    return self;
+}
+
+- (id<UIViewControllerAnimatedTransitioning>)animationControllerForDismissedController:(UIViewController *)dismissed {
+    _presenting = NO;
+    return self;
+}
+
+- (NSTimeInterval)transitionDuration:(id<UIViewControllerContextTransitioning>)transitionContext {
+    return SGRReduceMotion() ? 0.18 : 0.44;
+}
+
+- (void)animateTransition:(id<UIViewControllerContextTransitioning>)ctx {
+    UIView *container = ctx.containerView;
+    if (!container) {
+        [ctx completeTransition:NO];
+        return;
+    }
+    CGFloat fullR = deviceScreenRadius();
+
+    if (_presenting) {
+        [container addSubview:self.view];
+        self.view.frame = container.bounds;
+        [self.view layoutIfNeeded];
+
+        CGFloat cardR = kCardRadius;
+        CGRect card = SGRYouTubeBarCardFrameIn(container, &cardR);
+        CGRect barArt = SGRYouTubeBarArtworkFrameIn(container);
+        UIImage *art = [self currentArtworkImage];
+        if (CGRectIsNull(card) || CGRectIsEmpty(card) || SGRReduceMotion()) {
+            _sheet.frame = container.bounds;
+            _sheet.layer.cornerRadius = 0;
+            _sheet.alpha = 0;
+            [UIView animateWithDuration:0.24 animations:^{
+                self->_sheet.alpha = 1;
+            } completion:^(BOOL f) {
+                self->_presenting = NO;
+                [ctx completeTransition:!ctx.transitionWasCancelled];
+            }];
+            return;
+        }
+
+        CGRect endFrame = container.bounds;
+        CGFloat sx = endFrame.size.width > 0 ? card.size.width / endFrame.size.width : 1.0;
+        CGFloat sy = endFrame.size.height > 0 ? card.size.height / endFrame.size.height : 1.0;
+        CGFloat s = MIN(sx, sy);
+
+        _sheet.frame = endFrame;
+        _sheet.layer.cornerRadius = cardR / MAX(0.1, s);
+        _sheet.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(s, s),
+                                                   CGAffineTransformMakeTranslation(CGRectGetMidX(card) - CGRectGetMidX(endFrame),
+                                                                                    CGRectGetMidY(card) - CGRectGetMidY(endFrame)));
+        _sheet.alpha = 0.0;
+
+        UIImageView *flyingArt = nil;
+        CGRect targetArt = [self stageArtworkFrameInView:container];
+        if (art && !CGRectIsNull(barArt) && !CGRectIsNull(targetArt)) {
+            flyingArt = [[UIImageView alloc] initWithImage:art];
+            flyingArt.contentMode = UIViewContentModeScaleAspectFill;
+            flyingArt.clipsToBounds = YES;
+            flyingArt.layer.cornerCurve = kCACornerCurveContinuous;
+            flyingArt.layer.cornerRadius = barArt.size.width * 0.5;
+            flyingArt.frame = barArt;
+            [container addSubview:flyingArt];
+            _coverArtwork.alpha = 0.0;
+        }
+
+        [UIView animateWithDuration:0.44 delay:0 usingSpringWithDamping:0.90 initialSpringVelocity:0.4
+                            options:UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            self->_sheet.transform = CGAffineTransformIdentity;
+            self->_sheet.layer.cornerRadius = fullR;
+            self->_sheet.alpha = 1.0;
+            if (flyingArt) {
+                flyingArt.frame = targetArt;
+                flyingArt.layer.cornerRadius = (self->_stageMode == SGRYTStageCover) ? SGRRadiusArtwork : kVideoRadius;
+                flyingArt.alpha = (self->_stageMode == SGRYTStageCover) ? 1.0 : 0.0;
+            }
+        } completion:^(BOOL finished) {
+            [flyingArt removeFromSuperview];
+            self->_coverArtwork.alpha = 1.0;
+            self->_sheet.layer.cornerRadius = 0.0;
+            self->_presenting = NO;
+            [ctx completeTransition:!ctx.transitionWasCancelled];
+        }];
+    } else {
+        CGFloat cardR = kCardRadius;
+        CGRect card = SGRYouTubeBarCardFrameIn(container, &cardR);
+        CGRect barArt = SGRYouTubeBarArtworkFrameIn(container);
+        CGRect startFrame = container.bounds;
+        UIImage *art = [self currentArtworkImage];
+        if (CGRectIsNull(card) || CGRectIsEmpty(card) || SGRReduceMotion()) {
+            [UIView animateWithDuration:0.24 animations:^{
+                self->_sheet.transform = CGAffineTransformMakeTranslation(0, startFrame.size.height);
+                self->_sheet.alpha = 0.0;
+            } completion:^(BOOL f) {
+                [self.view removeFromSuperview];
+                [ctx completeTransition:YES];
+            }];
+            return;
+        }
+
+        UIImageView *flyingArt = nil;
+        CGRect srcArt = [self stageArtworkFrameInView:container];
+        if (art && !CGRectIsNull(srcArt) && !CGRectIsNull(barArt) && _stageMode == SGRYTStageCover) {
+            flyingArt = [[UIImageView alloc] initWithImage:art];
+            flyingArt.contentMode = UIViewContentModeScaleAspectFill;
+            flyingArt.clipsToBounds = YES;
+            flyingArt.layer.cornerCurve = kCACornerCurveContinuous;
+            flyingArt.layer.cornerRadius = SGRRadiusArtwork;
+            flyingArt.frame = srcArt;
+            [container addSubview:flyingArt];
+            _coverArtwork.alpha = 0.0;
+        }
+
+        CGFloat s = startFrame.size.width > 0 ? card.size.width / startFrame.size.width : 0.9;
+        _sheet.layer.cornerRadius = fullR;
+        [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.94 initialSpringVelocity:0.2
+                            options:UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            self->_sheet.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(s, s),
+                                                             CGAffineTransformMakeTranslation(CGRectGetMidX(card) - CGRectGetMidX(startFrame),
+                                                                                              CGRectGetMidY(card) - CGRectGetMidY(startFrame)));
+            self->_sheet.layer.cornerRadius = cardR / MAX(0.1, s);
+            self->_sheet.alpha = 0.0;
+            if (flyingArt) {
+                flyingArt.frame = barArt;
+                flyingArt.layer.cornerRadius = barArt.size.width * 0.5;
+            }
+        } completion:^(BOOL finished) {
+            [flyingArt removeFromSuperview];
+            [self.view removeFromSuperview];
+            [ctx completeTransition:YES];
+        }];
+    }
+}
+
+#pragma mark - 1:1 Geometry Layout
+
+- (void)layoutLyricsViewsForCurrentState {
+    CGRect b = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGFloat w = b.size.width;
+    CGFloat topY = MAX(safe.top, 44.0) + 4.0;
+    CGFloat stageTop = topY + SGRGlassCircleSize + 10.0;
+    CGFloat thumbTop = stageTop + 8.0;
+
+    _lyricsThumb.frame = CGRectMake(kStageMargin, thumbTop, kThumbSide, kThumbSide);
+    _lyricsThumbImage.frame = _lyricsThumb.bounds;
+    SGRShadowPlate *tp = SGRShadowPlateIn(_lyricsThumb, kThumbShadowKey);
+    tp.bounds = _lyricsThumb.bounds;
+    tp.center = CGPointMake(CGRectGetMidX(_lyricsThumb.bounds), CGRectGetMidY(_lyricsThumb.bounds));
+
+    CGFloat linesTop = (_lyricsAlone && SGRLyricsHideMode() == SGRLyricsHideAll)
+        ? safe.top + 8.0
+        : thumbTop + kThumbSide + 18.0;
+    CGFloat linesBottom = _lyricsAlone
+        ? b.size.height - MAX(safe.bottom, 16.0)
+        : CGRectGetMinY(_controlsBlock.frame) - 8.0;
+    _lyricsStage.frame = CGRectMake(0, linesTop, w, MAX(120.0, linesBottom - linesTop));
+    _karaokeView.frame = _lyricsStage.bounds;
+    _lyricsEmptyLabel.frame = CGRectInset(_lyricsStage.bounds, 28, 40);
+}
+
+- (void)layoutStageAndInfo {
+    CGRect b = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGFloat w = b.size.width;
+    CGFloat topY = MAX(safe.top, 44.0) + 4.0;
+    CGFloat stageTop = topY + SGRGlassCircleSize + 10.0;
+
+    CGFloat infoH = 54.0;
+    CGFloat controlsTop = CGRectGetMinY(_controlsBlock.frame);
+    CGFloat infoY = controlsTop - infoH - 14.0;
+
+    if (_stageMode == SGRYTStageLyrics) {
+        CGFloat thumbTop = stageTop + 8.0;
+        CGFloat titleX = kStageMargin + kThumbSide + kThumbGap;
+        CGFloat actionW = 40.0;
+        CGFloat textW = MAX(60.0, w - titleX - kStageMargin - actionW - 8.0);
+        _infoRow.frame = CGRectMake(0, round(thumbTop + (kThumbSide - infoH) * 0.5), w, infoH);
+        _titleLabel.frame = CGRectMake(titleX, 4.0, textW, 25.0);
+        _artistButton.frame = CGRectMake(titleX, 30.0, textW, 22.0);
+        _artistLabel.frame = _artistButton.bounds;
+        _infoActionBtn.frame = CGRectMake(w - kStageMargin - actionW, round((infoH - 40.0) * 0.5), actionW, 40.0);
+    } else {
+        _infoRow.frame = CGRectMake(0, infoY, w, infoH);
+        CGFloat actionW = 40.0;
+        CGFloat textW = MAX(80.0, w - 2 * kStageMargin - actionW - 8.0);
+        _titleLabel.frame = CGRectMake(kStageMargin, 2.0, textW, 26.0);
+        _artistButton.frame = CGRectMake(kStageMargin, 29.0, textW, 22.0);
+        _artistLabel.frame = _artistButton.bounds;
+        _infoActionBtn.frame = CGRectMake(w - kStageMargin - actionW, round((infoH - 40.0) * 0.5), actionW, 40.0);
+    }
+
+    CGFloat stageH = MAX(160.0, infoY - stageTop - 12.0);
+    // Cover stage (392x392 on 440pt phone, centered vertically in stage)
+    _coverStage.frame = CGRectMake(0, stageTop, w, stageH);
+    CGFloat coverSide = MIN(w - 2 * kStageMargin, stageH - 52.0);
+    _coverArtwork.bounds = CGRectMake(0, 0, coverSide, coverSide);
+    _coverArtwork.center = CGPointMake(w * 0.5, round((stageH - 42.0) * 0.5));
+    SGRShadowPlate *plate = SGRShadowPlateIn(_coverStage, kShadowPlateKey);
+    plate.bounds = _coverArtwork.bounds;
+    plate.center = _coverArtwork.center;
+
+    _hold2xBadge.center = CGPointMake(w * 0.5, CGRectGetMinY(_coverArtwork.frame) + 26.0);
+    SGRGlassCapsuleInside(_hold2xBadge, kHoldBadgeGlassKey, _hold2xBadge.bounds.size, NO);
+
+    CGFloat chipY = MIN(stageH - 20.0, CGRectGetMaxY(_coverArtwork.frame) + 24.0);
+    _switchToVideoChip.center = CGPointMake(w * 0.5, chipY);
+    SGRGlassCapsuleInside(_switchToVideoChip, kChipGlassKey, _switchToVideoChip.bounds.size, NO);
+
+    // Video stage (392pt wide 16:9 r=18 + crisp glass pill bar right under it)
+    _videoWrap.frame = CGRectMake(0, stageTop, w, stageH);
+    CGFloat vw = w - 2 * kStageMargin;
+    double aspect = [SGYouTubeTransport shared].videoAspectRatio;
+    if (aspect < 0.8 || aspect > 2.4) aspect = 16.0 / 9.0;
+    CGFloat vh = MIN(stageH - 48.0, round(vw / aspect));
+    _videoSurface.bounds = CGRectMake(0, 0, vw, vh);
+    _videoSurface.center = CGPointMake(w * 0.5, round((stageH - 44.0) * 0.5));
+
+    CGFloat pillBarY = CGRectGetMaxY(_videoSurface.frame) + 12.0;
+    _videoPillsBar.frame = CGRectMake(kStageMargin, pillBarY, vw, 32.0);
+    NSArray<UIButton *> *pills = @[_pillArtwork, _pillRadio, _pillSpeed, _pillQueue];
+    CGFloat totalPillsW = 0;
+    for (UIButton *p in pills) totalPillsW += p.bounds.size.width;
+    CGFloat gap = 8.0;
+    CGFloat rowW = totalPillsW + gap * (pills.count - 1);
+    CGFloat px = MAX(0, floor((vw - rowW) * 0.5));
+    for (UIButton *p in pills) {
+        p.frame = CGRectMake(px, 1.0, p.bounds.size.width, 30.0);
+        px += p.bounds.size.width + gap;
+    }
+
+    [self layoutLyricsViewsForCurrentState];
+}
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
+    if (CGRectIsEmpty(b)) return;
     _sheet.frame = b;
     _field.frame = b;
+    if (_visualiser) _visualiser.frame = b;
 
     UIEdgeInsets safe = self.view.safeAreaInsets;
     CGFloat w = b.size.width;
-    CGFloat topY = MAX(safe.top, 44.0) + 4;
+    CGFloat topY = MAX(safe.top, 44.0) + 4.0;
 
-    _closeBtn.center = CGPointMake(20 + SGRGlassCircleSize * 0.5, topY + SGRGlassCircleSize * 0.5);
-    _moreBtn.center = CGPointMake(w - 20 - SGRGlassCircleSize * 0.5, topY + SGRGlassCircleSize * 0.5);
-    _headerBadge.frame = CGRectMake(80, topY + 12, MAX(40, w - 160), 20);
+    // Header (exact PlayerHeader.x positions)
+    _closeBtn.center = CGPointMake(20.0 + SGRGlassCircleSize * 0.5, topY + SGRGlassCircleSize * 0.5);
+    _moreBtn.center = CGPointMake(w - 20.0 - SGRGlassCircleSize * 0.5, topY + SGRGlassCircleSize * 0.5);
+    _headerContext.frame = CGRectMake(76.0, topY + 13.0, MAX(40.0, w - 152.0), 18.0);
     SGRGlassInside(_closeBtn, kPlayerGlassKey, SGRGlassCircleSize);
     SGRGlassInside(_moreBtn, kPlayerGlassKey, SGRGlassCircleSize);
 
-    CGFloat footY = b.size.height - MAX(safe.bottom, 20.0) - 36;
-    CGFloat fGap = MAX(40, (w - 160) * 0.5);
-    _footerLyricsBtn.frame = CGRectMake(floor(w * 0.5 - fGap - 22), footY, 44, 34);
-    _footerFullscreenBtn.frame = CGRectMake(floor(w * 0.5 - 22), footY, 44, 34);
-    _footerQueueBtn.frame = CGRectMake(floor(w * 0.5 + fGap - 22), footY, 44, 34);
-    _queueBadge.frame = CGRectMake(25, 1, 16, 14);
+    // Lowered Footer Row (exact PlayerFooter.x: 0.2 / 0.5 / 0.8 * w)
+    CGFloat footMidY = b.size.height - MAX(safe.bottom + kFooterRowAboveSafe, kFooterRowMinBottom);
+    CGFloat footH = 44.0;
+    _footerRow.frame = CGRectMake(0, round(footMidY - footH * 0.5), w, footH);
+    _footerLyricsBtn.frame = CGRectMake(round(w * 0.20 - 22.0), 0, 44.0, 44.0);
+    _footerRouteWrap.frame = CGRectMake(round(w * 0.50 - 22.0), 0, 44.0, 44.0);
+    _footerRoutePicker.frame = _footerRouteWrap.bounds;
+    _footerRouteGlyph.center = CGPointMake(22.0, 22.0);
+    _footerQueueBtn.frame = CGRectMake(round(w * 0.80 - 22.0), 0, 44.0, 44.0);
 
-    CGFloat transportY = footY - 66;
-    _playBtn.frame = CGRectMake(floor(w * 0.5 - 32), transportY - 4, 64, 56);
-    _prevBtn.frame = CGRectMake(floor(w * 0.5 - 114), transportY + 4, 48, 40);
-    _nextBtn.frame = CGRectMake(floor(w * 0.5 + 66), transportY + 4, 48, 40);
-    _repeatBtn.frame = CGRectMake(20, transportY + 6, 36, 36);
-    _radioBtn.frame = CGRectMake(w - 56, transportY + 6, 36, 36);
+    // Controls Block (Scrubber + Transport + optional Volume row matching PlayerVolume.m)
+    BOOL hasVol = (_volumeRow != nil);
+    CGFloat scrubH = 46.0;
+    CGFloat transportH = 68.0;
+    CGFloat volH = hasVol ? 44.0 : 0.0;
+    CGFloat blockH = scrubH + 14.0 + transportH + (hasVol ? 14.0 + volH : 0.0);
+    CGFloat blockTop = CGRectGetMinY(_footerRow.frame) - (hasVol ? 10.0 : 18.0) - blockH;
+    _controlsBlock.frame = CGRectMake(0, blockTop, w, blockH);
 
-    CGFloat scrubY = transportY - 46;
-    _scrubber.frame = CGRectMake(24, scrubY, w - 48, 28);
-    _elapsedLabel.frame = CGRectMake(24, scrubY + 24, 64, 16);
-    _remainingLabel.frame = CGRectMake(w - 88, scrubY + 24, 64, 16);
+    _scrubber.frame = CGRectMake(kStageMargin, 0, w - 2 * kStageMargin, 28.0);
+    _elapsedLabel.frame = CGRectMake(kStageMargin, 26.0, 72.0, 16.0);
+    _remainingLabel.frame = CGRectMake(w - kStageMargin - 72.0, 26.0, 72.0, 16.0);
 
-    CGFloat infoY = scrubY - 56;
-    _titleLabel.frame = CGRectMake(24, infoY, w - 48, 26);
-    _artistLabel.frame = CGRectMake(24, infoY + 27, w - 48, 20);
+    CGFloat transY = scrubH + 14.0;
+    CGFloat midX = w * 0.5;
+    _playBtn.frame = CGRectMake(round(midX - 32.0), transY, 64.0, 64.0);
+    if (_hideShuffle && _hideRepeat) {
+        CGFloat span = (w - 2 * kStageMargin) * 0.25;
+        _prevBtn.frame = CGRectMake(round(midX - span - 28.0), transY + 4.0, 56.0, 56.0);
+        _nextBtn.frame = CGRectMake(round(midX + span - 28.0), transY + 4.0, 56.0, 56.0);
+    } else {
+        _prevBtn.frame = CGRectMake(round(midX - 96.0 - 28.0), transY + 4.0, 56.0, 56.0);
+        _nextBtn.frame = CGRectMake(round(midX + 96.0 - 28.0), transY + 4.0, 56.0, 56.0);
+    }
+    _shuffleBtn.frame = CGRectMake(20.0, transY + 10.0, 44.0, 44.0);
+    _repeatBtn.frame = CGRectMake(w - 64.0, transY + 10.0, 44.0, 44.0);
+    _repeatDot.frame = CGRectMake(20.0, 36.0, 4.0, 4.0);
 
-    CGFloat stageTop = topY + SGRGlassCircleSize + 10;
-    CGFloat stageH = MAX(140, infoY - stageTop - 12);
-    CGRect stageRect = CGRectMake(SGRSideMargin, stageTop, w - 2 * SGRSideMargin, stageH);
+    if (_volumeRow) {
+        _volumeRow.frame = CGRectMake(kStageMargin, transY + transportH + 14.0, w - 2 * kStageMargin, 32.0);
+    }
 
-    _videoSurface.bounds = CGRectMake(0, 0, w - 48.0, stageH);
-    _videoSurface.center = CGPointMake(w * 0.5, stageTop + stageH * 0.5);
-
-    _coverContainer.frame = stageRect;
-    CGFloat coverSide = MIN(w - 64, stageH - 16);
-    _coverArtwork.bounds = CGRectMake(0, 0, coverSide, coverSide);
-    _coverArtwork.center = CGPointMake(stageRect.size.width * 0.5, stageRect.size.height * 0.5);
-    SGRShadowPlate *plate = SGRShadowPlateIn(_coverContainer, kPlayerGlassKey);
-    plate.bounds = _coverArtwork.bounds;
-    plate.center = _coverArtwork.center;
-    _switchVideoPill.center = CGPointMake(CGRectGetMaxX(_coverArtwork.frame) - _switchVideoPill.bounds.size.width * 0.5 - 12,
-                                          CGRectGetMaxY(_coverArtwork.frame) - _switchVideoPill.bounds.size.height * 0.5 - 12);
-    SGRGlassCapsuleInside(_switchVideoPill, kPlayerGlassKey, _switchVideoPill.bounds.size, NO);
-
-    _lyricsContainer.frame = stageRect;
-    _lyricsMiniThumb.frame = CGRectMake(8, 4, 54, 54);
-    CGFloat pillW = _lyricsBackPill.bounds.size.width;
-    _lyricsBackPill.center = CGPointMake(stageRect.size.width - pillW * 0.5 - 8, 31);
-    SGRGlassCapsuleInside(_lyricsBackPill, kPlayerGlassKey, _lyricsBackPill.bounds.size, NO);
-    _lyricsTrackTitle.frame = CGRectMake(74, 8, MAX(40, CGRectGetMinX(_lyricsBackPill.frame) - 82), 46);
-    _lyricsTable.frame = CGRectMake(0, 68, stageRect.size.width, MAX(60, stageRect.size.height - 68));
-    _lyricsStatusLabel.frame = CGRectInset(_lyricsTable.frame, 20, 40);
+    [self layoutStageAndInfo];
 }
 
+@end
+
+@implementation UIButton (SGRYouTubeHeaderPress)
+- (void)sgr_headerDown {
+    UIView *circle = objc_getAssociatedObject(self, kPlayerGlassKey);
+    triggerControlPressSpring(circle, YES, 0.92);
+}
+- (void)sgr_headerUp {
+    UIView *circle = objc_getAssociatedObject(self, kPlayerGlassKey);
+    triggerControlPressSpring(circle, NO, 1.0);
+}
 @end
 
 void SGRPresentYouTubeFullPlayer(void) {
@@ -1122,15 +2139,43 @@ void SGRPresentYouTubeFullPlayer(void) {
 
     SGRYouTubePlayerController *vc = [SGRYouTubePlayerController new];
     sg_fullPlayer = vc;
-    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    vc.modalPresentationStyle = UIModalPresentationCustom;
+    vc.transitioningDelegate = vc;
     SGPresentDark(vc);
     [top presentViewController:vc animated:YES completion:nil];
 }
 
-#pragma mark - Now Playing Bar Hook + Floating Fallback Card
+#pragma mark - Now Playing Bar Hook + Inline Tab Bar Support + Morph Frames
 
 static __weak UIViewController *sg_npbContainer;
 static SGRYouTubeBarCard *sg_floatingBarCard;
+
+static SGRYouTubeBarCard *activeBarCardInWindow(UIWindow *window) {
+    UIView *containerView = sg_npbContainer.viewIfLoaded;
+    if (containerView && containerView.window == window) {
+        SGRYouTubeBarCard *card = objc_getAssociatedObject(containerView, kBarCardKey);
+        if (card && !card.hidden && card.window == window) return card;
+    }
+    if (sg_floatingBarCard && !sg_floatingBarCard.hidden && sg_floatingBarCard.window == window) {
+        return sg_floatingBarCard;
+    }
+    return nil;
+}
+
+CGRect SGRYouTubeBarCardFrameIn(UIView *host, CGFloat *radius) {
+    UIWindow *win = [host isKindOfClass:UIWindow.class] ? (UIWindow *)host : host.window;
+    SGRYouTubeBarCard *card = activeBarCardInWindow(win);
+    if (!card || !host) return CGRectNull;
+    if (radius) *radius = kCardRadius;
+    return [card convertRect:card.bounds toView:host];
+}
+
+CGRect SGRYouTubeBarArtworkFrameIn(UIView *host) {
+    UIWindow *win = [host isKindOfClass:UIWindow.class] ? (UIWindow *)host : host.window;
+    SGRYouTubeBarCard *card = activeBarCardInWindow(win);
+    if (!card || !host) return CGRectNull;
+    return [card artworkFrameInView:host];
+}
 
 static SGRYouTubeBarCard *barCardIn(UIView *host) {
     SGRYouTubeBarCard *card = objc_getAssociatedObject(host, kBarCardKey);
@@ -1150,7 +2195,7 @@ static void syncYouTubeMiniBar(void) {
 
     if (!ytActive) {
         if (barChildView) {
-            barChildView.alpha = 1;
+            barChildView.alpha = 1.0;
             barChildView.userInteractionEnabled = YES;
         }
         if (containerView) {
@@ -1161,12 +2206,12 @@ static void syncYouTubeMiniBar(void) {
         return;
     }
 
-    CGFloat radius = 24;
+    CGFloat radius = kCardRadius;
     CGRect cardRect = containerView.window ? SGRNowPlayingCardFrameIn(containerView, &radius) : CGRectNull;
     if (!CGRectIsNull(cardRect) && cardRect.size.width > 80 && cardRect.size.height > 30) {
         sg_floatingBarCard.hidden = YES;
         if (barChildView) {
-            barChildView.alpha = 0;
+            barChildView.alpha = 0.0;
             barChildView.userInteractionEnabled = NO;
         }
         SGRYouTubeBarCard *card = barCardIn(containerView);
@@ -1179,7 +2224,7 @@ static void syncYouTubeMiniBar(void) {
         return;
     }
 
-    // Fallback when Spotify has never loaded a session track so NowPlayingBarContainer is not mounted.
+    // Cold-launch fallback when Spotify has never loaded a session track: honor SGRTabBarInlineSlot & SGRTabBarGlassRow.
     UIWindow *keyWin = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
         if (![s isKindOfClass:UIWindowScene.class]) continue;
@@ -1195,14 +2240,30 @@ static void syncYouTubeMiniBar(void) {
     if (!sg_floatingBarCard) {
         sg_floatingBarCard = [[SGRYouTubeBarCard alloc] initWithFrame:CGRectZero];
     }
-    UIEdgeInsets safe = rootView.safeAreaInsets;
-    CGRect floatFrame = CGRectMake(21, rootView.bounds.size.height - MAX(safe.bottom, 20) - 62,
-                                   MAX(180, rootView.bounds.size.width - 42), 56);
+
+    CGRect target = CGRectNull;
+    if (SGRTabBarMinimized()) {
+        target = SGRTabBarInlineSlot(rootView, 56.0);
+    }
+    if (CGRectIsNull(target)) {
+        CGRect barRow = SGRTabBarGlassRow(rootView);
+        UIEdgeInsets safe = rootView.safeAreaInsets;
+        if (!CGRectIsNull(barRow) && barRow.size.width > 120) {
+            target = CGRectMake(barRow.origin.x,
+                                rootView.bounds.size.height - MAX(safe.bottom, 20.0) - 62.0 - 66.0,
+                                barRow.size.width, 56.0);
+        } else {
+            target = CGRectMake(21.0, rootView.bounds.size.height - MAX(safe.bottom, 20.0) - 62.0 - 66.0,
+                                MAX(180.0, rootView.bounds.size.width - 42.0), 56.0);
+        }
+    }
+
     if (sg_floatingBarCard.superview != rootView) [rootView addSubview:sg_floatingBarCard];
     [rootView bringSubviewToFront:sg_floatingBarCard];
-    if (!CGRectEqualToRect(sg_floatingBarCard.frame, floatFrame)) sg_floatingBarCard.frame = floatFrame;
     sg_floatingBarCard.hidden = NO;
-    SGRGlassFloatingCard(sg_floatingBarCard, kBarGlassKey, kBarFilmKey, 24);
+    SGRAnimate(SGRMotionBar, ^{
+        if (!CGRectEqualToRect(sg_floatingBarCard.frame, target)) sg_floatingBarCard.frame = target;
+    }, nil);
     [sg_floatingBarCard syncWithTransport];
 }
 
@@ -1211,6 +2272,13 @@ static void syncYouTubeMiniBar(void) {
     %orig;
     sg_npbContainer = (UIViewController *)self;
     syncYouTubeMiniBar();
+}
+%end
+
+%hook _TtC23NavigationUI_TabBarImpl19TabBarContainerImpl
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if ([SGYouTubeTransport shared].active) syncYouTubeMiniBar();
 }
 %end
 

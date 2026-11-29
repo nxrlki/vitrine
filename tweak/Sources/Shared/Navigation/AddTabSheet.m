@@ -117,7 +117,7 @@ static void showProblem(UIViewController *page, NSString *title, NSString *messa
         NSDictionary *tab = _presets[(NSUInteger)path.row];
         BOOL current = [tab[SGTabURI] isEqualToString:_draft.uri];
         SGFillCell(cell, tab[SGTabTitle], tab[SGTabURI], nil, nil);
-        cell.accessoryView = current ? SGSymbolView(@"checkmark", 15, UIImageSymbolWeightSemibold, 24) : previewOf(tab[SGTabIcon], NO, 24);
+        cell.accessoryView = current ? SGSymbolView(@"checkmark", 15, UIImageSymbolWeightSemibold, 24) : previewOf(tab[SGTabIcon], [tab[SGTabIconSet] isEqual:SGTabIconSetSymbols], 24);
     } else {
         SGFillCell(cell, @"Enter a custom link…", nil, nil, @"link");
     }

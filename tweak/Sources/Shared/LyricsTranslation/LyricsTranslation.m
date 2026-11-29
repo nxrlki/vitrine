@@ -7,6 +7,7 @@
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/LyricsSources/LyricsSources.h"
 #import "Shared/LocalFiles/LocalFiles.h"
+#import "Shared/YouTube/SGYouTube.h"
 #import "Headers/SPTPlayer.h"
 #import "LyricsTranslation.h"
 
@@ -460,7 +461,7 @@ SGTranslationSource *SGAITranslatorSource(void) {
 #pragma mark - asking
 
 NSString *SGLyricsSongName(NSString *trackID) {
-    NSDictionary *local = trackID ? SGLocalFileInfo(trackID) : nil;
+    NSDictionary *local = trackID ? (SGLocalFileInfo(trackID) ?: SGYouTubeLyricsInfo(trackID)) : nil;
     SPTPlayerTrack *track = trackID && !local ? SGKaraokeTrackFor(trackID) : nil;
     NSString *title = local ? local[@"title"] : track.trackTitle, *artist = local ? local[@"artist"] : track.artistName;
     if (![title isKindOfClass:NSString.class] || !title.length) return nil;

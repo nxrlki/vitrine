@@ -12,6 +12,7 @@
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/LocalFiles/LocalFiles.h"
 #import "Shared/LocalFiles/LocalLyrics.h"
+#import "Shared/YouTube/SGYouTube.h"
 #import "Settings/SGSourcesPage.h"
 #import "Settings/SGPageStyle.h"
 #import "Headers/SPTPlayer.h"
@@ -262,8 +263,8 @@ BOOL SGLyricsEnabled(void) {
 SGLyricsQuery *SGLyricsQueryFor(NSString *trackID) {
     SGLyricsQuery *query = [SGLyricsQuery new];
     query.trackID = trackID;
-    // A local file is named by its own key: its tags, and the names the user gave it over them.
-    NSDictionary *local = SGLocalFileInfo(trackID);
+    // A local file or YouTube track is named by its own metadata.
+    NSDictionary *local = SGLocalFileInfo(trackID) ?: SGYouTubeLyricsInfo(trackID);
     if (local) {
         query.title = local[@"title"];
         query.artist = local[@"artist"];

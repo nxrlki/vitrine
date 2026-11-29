@@ -116,6 +116,10 @@ void SGSpotifyISRC(NSString *uri, NSUInteger tries, void (^done)(NSString *isrc)
 double SGHapticsStrength(NSString *key);
 SGMusicFollows SGMusicHapticsFollows(void);
 
+// The vibratons engine fed by external audio streams (e.g. normalized YouTube playback).
+void SGMusicHapticsSetExternalActive(BOOL active);
+void SGMusicHapticsFeedExternal(const float *mono, uint32_t frames, double sampleRate);
+
 // The Vibrations page, linked from Mod Settings' main page: the preview, then a card for Controls and one for Music
 // Haptics, each opening out into its settings while it is on.
 UIViewController *SGVibrationsSettingsPage(void);

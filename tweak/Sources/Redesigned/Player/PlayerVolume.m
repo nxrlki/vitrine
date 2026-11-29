@@ -413,3 +413,7 @@ void SGRPlayerVolumeSliderSet(UISlider *slider) {
     if (slider != ((SGRVolumeRow *)row).systemSlider) return;
     dispatch_async(dispatch_get_main_queue(), ^{ [(SGRVolumeRow *)row systemSliderSet]; });
 }
+
+UIView *SGRPlayerMakeVolumeRow(void) {
+    return [[SGRVolumeRow alloc] initWithFrame:CGRectZero];
+}

@@ -301,72 +301,273 @@ static CGFloat screenRadius(void) {
     [CATransaction commit];
 }
 
-static __weak UIView *sg_activePlayerOverlay;
-static void healPlayerGlassHierarchy(UIView *playerRoot);
+static __weak UIView *sg_playerOverlay, *sg_npvView, *sg_headerHost;
+static __weak id sg_activeFollower;
+static NSUInteger sg_healGen;
+static char kBaselineKey;
 
-// Collect every UIVisualEffectView in the hierarchy, including hidden/alpha-0 containers (lyrics/MV controls).
-static void collectVisualEffectViews(UIView *view, NSMutableArray<UIVisualEffectView *> *out) {
-    if (!view) return;
-    if ([view isKindOfClass:UIVisualEffectView.class]) {
-        UIVisualEffectView *vev = (UIVisualEffectView *)view;
-        if (vev.effect) [out addObject:vev];
-    }
-    for (UIView *sub in view.subviews) {
-        collectVisualEffectViews(sub, out);
+@interface SGRViewBaseline : NSObject
+@property (nonatomic) BOOL clipsToBounds;
+@property (nonatomic) BOOL masksToBounds;
+@property (nonatomic) CGFloat cornerRadius;
+@property (nonatomic, strong) id cornerConfiguration;
+@property (nonatomic) BOOL allowsGroupOpacity;
+@property (nonatomic) BOOL hasGroupBlending;
+@property (nonatomic) BOOL allowsGroupBlending;
+@end
+
+@implementation SGRViewBaseline
+@end
+
+static BOOL isVitrineOrEffectView(UIView *v) {
+    if (!v || [v isKindOfClass:UIVisualEffectView.class]) return YES;
+    NSString *cls = NSStringFromClass(v.class);
+    return [cls hasPrefix:@"SG"] || [cls hasPrefix:@"SGR"];
+}
+
+static id safeCornerConfig(UIView *v) {
+    if (![v respondsToSelector:@selector(cornerConfiguration)]) return nil;
+    @try {
+        return [(id)v cornerConfiguration];
+    } @catch (__unused NSException *e) {
+        return nil;
     }
 }
 
-// Restores Liquid Glass backdrops after a player transition cancels by clearing any stray ancestor
-// layer masks/transforms/rasterization and forcing a genuine didMoveToWindow rebuild with a fresh effect.
-static void healPlayerGlassHierarchy(UIView *playerRoot) {
-    if (!playerRoot || !playerRoot.window) return;
+static void setSafeCornerConfig(UIView *v, id cfg) {
+    if (![v respondsToSelector:@selector(setCornerConfiguration:)]) return;
+    @try {
+        [(id)v setCornerConfiguration:cfg];
+    } @catch (__unused NSException *e) {}
+}
 
-    for (UIView *v = playerRoot; v && ![v isKindOfClass:UIWindow.class]; v = v.superview) {
+static SGRViewBaseline *captureBaseline(UIView *v) {
+    SGRViewBaseline *b = [SGRViewBaseline new];
+    b.clipsToBounds = v.clipsToBounds;
+    b.masksToBounds = v.layer.masksToBounds;
+    b.cornerRadius = v.layer.cornerRadius;
+    b.cornerConfiguration = safeCornerConfig(v);
+    b.allowsGroupOpacity = v.layer.allowsGroupOpacity;
+    @try {
+        id gb = [v.layer valueForKey:@"allowsGroupBlending"];
+        if ([gb respondsToSelector:@selector(boolValue)]) {
+            b.hasGroupBlending = YES;
+            b.allowsGroupBlending = [gb boolValue];
+        }
+    } @catch (__unused NSException *e) {}
+    return b;
+}
+
+static void recordChainFrom(UIView *start, NSMutableSet<UIView *> *visited) {
+    for (UIView *v = start; v && ![v isKindOfClass:UIWindow.class]; v = v.superview) {
+        if ([visited containsObject:v]) continue;
+        [visited addObject:v];
+        if (isVitrineOrEffectView(v)) continue;
+        if (!objc_getAssociatedObject(v, &kBaselineKey)) {
+            objc_setAssociatedObject(v, &kBaselineKey, captureBaseline(v), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+
+static void collectFullScreenWrappers(UIView *root, int depth, NSMutableSet<UIView *> *out) {
+    if (!root || depth > 6) return;
+    for (UIView *sub in root.subviews) {
+        if (isVitrineOrEffectView(sub)) continue;
+        if (sub.bounds.size.height > 400.0) {
+            [out addObject:sub];
+            collectFullScreenWrappers(sub, depth + 1, out);
+        }
+    }
+}
+
+static void recordPlayerBaseline(void) {
+    if (!SGPlayerIsOpen() || sg_activeFollower || SGPlayerTransitionEnds() > 0) return;
+    NSMutableSet<UIView *> *visited = [NSMutableSet set];
+    if (sg_headerHost.window) recordChainFrom(sg_headerHost, visited);
+    if (sg_npvView.window) recordChainFrom(sg_npvView, visited);
+    if (sg_playerOverlay.window) {
+        recordChainFrom(sg_playerOverlay, visited);
+        NSMutableSet<UIView *> *wrappers = [NSMutableSet set];
+        collectFullScreenWrappers(sg_playerOverlay, 0, wrappers);
+        for (UIView *w in wrappers) {
+            if (!objc_getAssociatedObject(w, &kBaselineKey)) {
+                objc_setAssociatedObject(w, &kBaselineKey, captureBaseline(w), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+        }
+    }
+}
+
+void SGRPlayerNoteHeaderHost(UIView *host) {
+    if (!host) return;
+    sg_headerHost = host;
+    if (SGPlayerIsOpen() && !sg_activeFollower && SGPlayerTransitionEnds() == 0 && host.window) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            recordPlayerBaseline();
+        });
+    }
+}
+
+static BOOL isTransitionAnimKey(NSString *key, CALayer *layer) {
+    CAAnimation *anim = [layer animationForKey:key];
+    if ([anim isKindOfClass:CAPropertyAnimation.class]) {
+        NSString *kp = ((CAPropertyAnimation *)anim).keyPath;
+        if ([kp isEqualToString:@"position"] || [kp isEqualToString:@"bounds"] ||
+            [kp isEqualToString:@"transform"] || [kp isEqualToString:@"sublayerTransform"] ||
+            [kp isEqualToString:@"opacity"] || [kp isEqualToString:@"cornerRadius"] ||
+            [kp isEqualToString:@"masksToBounds"]) {
+            return YES;
+        }
+    }
+    NSString *low = key.lowercaseString;
+    return [low containsString:@"transform"] || [low containsString:@"opacity"] ||
+           [low containsString:@"cornerradius"] || [low containsString:@"bounds"] ||
+           [low containsString:@"position"];
+}
+
+static void healPlayerGlassNow(NSString *reason) {
+    if (!SGPlayerIsOpen() || sg_activeFollower) return;
+    UIView *root = sg_playerOverlay.window ? sg_playerOverlay : sg_npvView.window ? sg_npvView : nil;
+    if (!root) {
+        UIView *v = sg_headerHost;
+        while (v.superview && ![v.superview isKindOfClass:UIWindow.class]) v = v.superview;
+        root = v;
+    }
+    if (!root || !root.window) return;
+
+    NSMutableSet<UIView *> *targets = [NSMutableSet set];
+    for (UIView *anchor in @[sg_headerHost ?: NSNull.null, sg_npvView ?: NSNull.null, sg_playerOverlay ?: NSNull.null]) {
+        if (![anchor isKindOfClass:UIView.class] || !anchor.window) continue;
+        for (UIView *v = anchor; v && ![v isKindOfClass:UIWindow.class]; v = v.superview) {
+            if (!isVitrineOrEffectView(v)) [targets addObject:v];
+        }
+    }
+    collectFullScreenWrappers(root, 0, targets);
+
+    NSMutableArray<NSString *> *fixes = [NSMutableArray array];
+    BOOL idle = (SGPlayerTransitionEnds() == 0);
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (UIView *v in targets) {
         CALayer *layer = v.layer;
-        if (layer.mask) layer.mask = nil;
-        if (!CATransform3DIsIdentity(layer.sublayerTransform)) layer.sublayerTransform = CATransform3DIdentity;
-        if (!CATransform3DIsIdentity(layer.transform)) layer.transform = CATransform3DIdentity;
-        if (layer.shouldRasterize) layer.shouldRasterize = NO;
-        if (v.alpha > 0.85 && v.alpha < 1.0) v.alpha = 1.0;
-        if (layer.opacity > 0.85f && layer.opacity < 1.0f) layer.opacity = 1.0f;
+        SGRViewBaseline *base = objc_getAssociatedObject(v, &kBaselineKey);
+        BOOL fullWrapper = (v.bounds.size.height > 400.0);
+        NSString *tag = NSStringFromClass(v.class);
+
+        if (layer.mask) {
+            layer.mask = nil;
+            [fixes addObject:[NSString stringWithFormat:@"%@.mask", tag]];
+        }
+        if (!CATransform3DIsIdentity(layer.sublayerTransform)) {
+            layer.sublayerTransform = CATransform3DIdentity;
+            [fixes addObject:[NSString stringWithFormat:@"%@.sublayerTransform", tag]];
+        }
+        if (!CATransform3DIsIdentity(layer.transform)) {
+            layer.transform = CATransform3DIdentity;
+            [fixes addObject:[NSString stringWithFormat:@"%@.transform", tag]];
+        }
+        if (!CGAffineTransformIsIdentity(v.transform)) {
+            v.transform = CGAffineTransformIdentity;
+        }
+        if (layer.shouldRasterize) {
+            layer.shouldRasterize = NO;
+            [fixes addObject:[NSString stringWithFormat:@"%@.shouldRasterize", tag]];
+        }
+        if (layer.filters.count) {
+            layer.filters = nil;
+            [fixes addObject:[NSString stringWithFormat:@"%@.filters", tag]];
+        }
+        if (v.alpha > 0.05 && v.alpha < 1.0) {
+            v.alpha = 1.0;
+            [fixes addObject:[NSString stringWithFormat:@"%@.alpha", tag]];
+        }
+        if (layer.opacity > 0.05f && layer.opacity < 1.0f) {
+            layer.opacity = 1.0f;
+            [fixes addObject:[NSString stringWithFormat:@"%@.opacity", tag]];
+        }
         if (layer.speed != 1.0f || layer.timeOffset != 0 || layer.beginTime != 0) {
             layer.speed = 1.0f;
             layer.timeOffset = 0;
             layer.beginTime = 0;
+            [fixes addObject:[NSString stringWithFormat:@"%@.clock", tag]];
         }
-        @try {
-            [layer setValue:@YES forKey:@"allowsGroupBlending"];
-        } @catch (__unused NSException *e) {}
-    }
 
-    NSMutableArray<UIVisualEffectView *> *views = [NSMutableArray array];
-    collectVisualEffectViews(playerRoot, views);
-    if (!views.count) return;
-
-    [UIView performWithoutAnimation:^{
-        for (UIVisualEffectView *vev in views) {
-            UIVisualEffect *cur = vev.effect;
-            if (!cur) continue;
-            UIVisualEffect *fresh = [NSStringFromClass(cur.class) containsString:@"Glass"]
-                ? SGGlassEffect()
-                : [cur copy];
-            if (!fresh) fresh = cur;
-            UIView *sup = vev.superview;
-            if (vev.translatesAutoresizingMaskIntoConstraints && sup) {
-                NSUInteger idx = [sup.subviews indexOfObject:vev];
-                vev.effect = nil;
-                [vev removeFromSuperview];
-                vev.effect = fresh;
-                if (idx <= sup.subviews.count) [sup insertSubview:vev atIndex:idx];
-                else [sup addSubview:vev];
-            } else {
-                vev.effect = nil;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    vev.effect = fresh;
-                });
+        if (base) {
+            if (v.clipsToBounds != base.clipsToBounds) {
+                v.clipsToBounds = base.clipsToBounds;
+                [fixes addObject:[NSString stringWithFormat:@"%@.clipsToBounds", tag]];
+            }
+            if (layer.masksToBounds != base.masksToBounds) {
+                layer.masksToBounds = base.masksToBounds;
+                [fixes addObject:[NSString stringWithFormat:@"%@.masksToBounds", tag]];
+            }
+            if (fabs(layer.cornerRadius - base.cornerRadius) > 0.1) {
+                layer.cornerRadius = base.cornerRadius;
+                [fixes addObject:[NSString stringWithFormat:@"%@.cornerRadius", tag]];
+            }
+            id curCfg = safeCornerConfig(v);
+            if ((curCfg != nil) != (base.cornerConfiguration != nil) ||
+                (curCfg && ![curCfg isEqual:base.cornerConfiguration])) {
+                setSafeCornerConfig(v, base.cornerConfiguration);
+                [fixes addObject:[NSString stringWithFormat:@"%@.cornerConfig", tag]];
+            }
+            if (layer.allowsGroupOpacity != base.allowsGroupOpacity) {
+                layer.allowsGroupOpacity = base.allowsGroupOpacity;
+                [fixes addObject:[NSString stringWithFormat:@"%@.groupOpacity", tag]];
+            }
+            if (base.hasGroupBlending) {
+                @try { [layer setValue:@(base.allowsGroupBlending) forKey:@"allowsGroupBlending"]; } @catch (__unused NSException *e) {}
+            }
+        } else if (fullWrapper) {
+            if (layer.masksToBounds && layer.cornerRadius > 0) {
+                layer.masksToBounds = NO;
+                v.clipsToBounds = NO;
+                [fixes addObject:[NSString stringWithFormat:@"%@.masksToBounds", tag]];
+            }
+            if (layer.cornerRadius > 0) {
+                layer.cornerRadius = 0;
+                [fixes addObject:[NSString stringWithFormat:@"%@.cornerRadius", tag]];
+            }
+            if (safeCornerConfig(v)) {
+                setSafeCornerConfig(v, nil);
+                [fixes addObject:[NSString stringWithFormat:@"%@.cornerConfig", tag]];
+            }
+            if (layer.allowsGroupOpacity) {
+                layer.allowsGroupOpacity = NO;
+                [fixes addObject:[NSString stringWithFormat:@"%@.groupOpacity", tag]];
             }
         }
-    }];
+
+        if (idle && layer.animationKeys.count) {
+            for (NSString *key in [layer.animationKeys copy]) {
+                if (isTransitionAnimKey(key, layer)) {
+                    [layer removeAnimationForKey:key];
+                    [fixes addObject:[NSString stringWithFormat:@"%@.anim(%@)", tag, key]];
+                }
+            }
+        }
+    }
+    [CATransaction commit];
+
+    SGRRebuildGlassIn(root);
+
+    static NSUInteger logged;
+    if (fixes.count && logged++ < 10) {
+        SGLog(@"player glass heal (%@): fixed [%@]", reason ?: @"?", [fixes componentsJoinedByString:@", "]);
+    }
+}
+
+void SGRSchedulePlayerGlassHeal(NSString *reason) {
+    NSUInteger gen = ++sg_healGen;
+    NSString *tag = [reason copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gen != sg_healGen) return;
+        healPlayerGlassNow(tag);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gen != sg_healGen) return;
+        healPlayerGlassNow(tag);
+    });
 }
 
 - (void)tearDown {
@@ -390,13 +591,6 @@ static void healPlayerGlassHierarchy(UIView *playerRoot) {
     [_sheet removeFromSuperview];
     [_cover removeFromSuperview];
     [CATransaction commit];
-    if (overlay && overlay.window) {
-        healPlayerGlassHierarchy(overlay);
-        __weak UIView *weakOverlay = overlay;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            healPlayerGlassHierarchy(weakOverlay);
-        });
-    }
     if (_coverHidden) SGRPlayerSetCoverHidden(NO);
     _coverHidden = NO;
     _cover = nil;
@@ -522,15 +716,12 @@ static char kOverlayFollowerKey;
     if (overlay && objc_getAssociatedObject(overlay, &kOverlayFollowerKey) == self) {
         objc_setAssociatedObject(overlay, &kOverlayFollowerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    if (sg_activeFollower == self) sg_activeFollower = nil;
     if (self.sped) {
         CALayer *cl = self.container.layer;
-        if (self.context.transitionWasCancelled || !overlay || overlay.layer.animationKeys.count == 0) {
-            cl.speed = 1;
-            cl.timeOffset = 0;
-            cl.beginTime = 0;
-        } else {
-            runAtSpeed(cl, 1);
-        }
+        cl.speed = 1.0f;
+        cl.timeOffset = 0;
+        cl.beginTime = 0;
     }
     // Whether a close in a Jam ends at t 0: Spotify parks the player at its bar frame's top, the strip's, and restY is the card's.
     if (self.closing && self.morph.masksStrip) {
@@ -540,8 +731,14 @@ static char kOverlayFollowerKey;
                   NSStringFromCGRect(self.morph.card), self.morph.restY, self.lastT);
         });
     }
+    BOOL wasOpen = !self.closing;
     [self.morph tearDown];
     self.morph = nil;
+    if (wasOpen && SGPlayerIsOpen()) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            recordPlayerBaseline();
+        });
+    }
 }
 @end
 
@@ -575,13 +772,22 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
     UIView *container = context.containerView;
     if (container.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular) return;
     UIViewController *to = [context viewControllerForKey:UITransitionContextToViewControllerKey];
+    UIViewController *fromVC = [context viewControllerForKey:UITransitionContextFromViewControllerKey];
     UIView *overlay = to.isBeingPresented ? [context viewForKey:UITransitionContextToViewKey] : [context viewForKey:UITransitionContextFromViewKey];
     if (!overlay || overlay.superview != container) return;
-    sg_activePlayerOverlay = overlay;
+    sg_playerOverlay = overlay;
+    if (fromVC.transitionCoordinator) {
+        [fromVC.transitionCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            if (ctx.isCancelled) SGRSchedulePlayerGlassHeal(@"fromVC coordinator cancelled");
+        }];
+    }
     SGRMorphFollower *old = objc_getAssociatedObject(transition, &kFollowerKey);
     [old finish];
     SGRMorphFollower *oldOnOverlay = objc_getAssociatedObject(overlay, &kOverlayFollowerKey);
     if (oldOnOverlay && oldOnOverlay != old) [oldOnOverlay finish];
+    // Interactive dismissals slide full-size without attaching _mask/sublayerTransform/runAtSpeed,
+    // preventing broken Liquid Glass backdrops if the user swipes down and cancels.
+    if (!to.isBeingPresented && context.isInteractive) return;
     SGRPlayerMorph *morph = [[SGRPlayerMorph alloc] initWithContainer:container overlay:overlay bar:ivarOf(transition, "npbSnapshotView") barRest:CGRectZero];
     if (!morph) return;
     [morph followFrom:ivarOf(transition, "npbView")];
@@ -596,8 +802,7 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
     follower.context = context;
     follower.lastY = CGFLOAT_MAX;
     if (SGRNowPlayingStripHeight() > 0) follower.npbFrame = rectIvarOf(transition, "npbFrame");
-    // A close plays faster: its slide, its stand-ins and so the morph that follows them. One Spotify runs on its own
-    // from the start, one dragged by a finger from when it is let go (tick:).
+    // A close plays faster: its slide, its stand-ins and so the morph that follows them.
     follower.closing = !to.isBeingPresented;
     follower.wasInteractive = context.isInteractive;
     if (follower.closing && !context.isInteractive) {
@@ -607,6 +812,7 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
     follower.link = [CADisplayLink displayLinkWithTarget:follower selector:@selector(tick:)];
     follower.link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
     [follower.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    sg_activeFollower = follower;
     objc_setAssociatedObject(transition, &kFollowerKey, follower, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(overlay, &kOverlayFollowerKey, follower, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [follower tick:follower.link];
@@ -629,30 +835,21 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
 - (void)viewWillDisappear:(BOOL)animated {
     %orig;
     UIViewController *vc = (UIViewController *)self;
-    if (vc.viewIfLoaded) sg_activePlayerOverlay = vc.viewIfLoaded;
+    if (vc.viewIfLoaded) sg_npvView = vc.viewIfLoaded;
     id<UIViewControllerTransitionCoordinator> coordinator = vc.transitionCoordinator;
     if (!coordinator) return;
-    __weak UIView *weakView = vc.viewIfLoaded;
     [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-        if (!ctx.isCancelled) return;
-        UIView *view = weakView;
-        if (!view || !view.window) return;
-        SGRMorphFollower *activeFollower = objc_getAssociatedObject(view, &kOverlayFollowerKey);
-        [activeFollower finish];
-        healPlayerGlassHierarchy(view);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            healPlayerGlassHierarchy(view);
-        });
+        if (ctx.isCancelled) SGRSchedulePlayerGlassHeal(@"npvWillDisappear cancelled");
     }];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     UIView *view = ((UIViewController *)self).viewIfLoaded;
-    if (view) sg_activePlayerOverlay = view;
+    if (view) sg_npvView = view;
     if (view.window) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            healPlayerGlassHierarchy(view);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            recordPlayerBaseline();
         });
     }
 }
@@ -663,8 +860,8 @@ static void followTransition(id transition, id<UIViewControllerContextTransition
     %init;
     [NSNotificationCenter.defaultCenter addObserverForName:SGPlayerTransitionEndedNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (SGPlayerIsOpen() && sg_activePlayerOverlay.window) {
-                healPlayerGlassHierarchy(sg_activePlayerOverlay);
+            if (SGPlayerIsOpen()) {
+                SGRSchedulePlayerGlassHeal(@"transition ended while open");
             }
         });
     }];

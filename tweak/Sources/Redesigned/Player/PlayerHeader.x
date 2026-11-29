@@ -102,6 +102,8 @@ static void glassInside(UIViewController *unit, NSArray<NSArray<NSString *> *> *
         found++;
     }
 
+    if (found > 0) SGRPlayerNoteHeaderHost(host);
+
     static NSMutableSet<NSString *> *logged;
     if (!logged) logged = [NSMutableSet set];
     NSString *unitName = NSStringFromClass(unit.class);

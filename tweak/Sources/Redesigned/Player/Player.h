@@ -240,3 +240,11 @@ CGFloat SGRSeekShareAt(UISlider *slider, CGPoint point);
 void SGRPlayerMenuWatch(UIView *button);
 // The same for the AI DJ's player, whose sheet has rows of its own.
 void SGRDJPlayerMenuWatch(UIView *button);
+// Presents the Lyrics Source popover anchored to `from` (PlayerMenu.m).
+void SGRPlayerPresentLyricsSourcePanel(UIView *from);
+// Creates an independent SGRVolumeRow instance matching the redesigned player's volume slider (PlayerVolume.m).
+UIView *SGRPlayerMakeVolumeRow(void);
+
+// PlayerMorph.x glass hierarchy tracking and cancelled-dismissal recovery.
+void SGRPlayerNoteHeaderHost(UIView *host);
+void SGRSchedulePlayerGlassHeal(NSString *reason);

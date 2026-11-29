@@ -6,6 +6,13 @@
 #import <objc/message.h>
 
 static __weak SPTLinkDispatcherImplementation *sg_linkDispatcher;
+static NSMutableArray<BOOL (^)(NSURL *uri)> *sg_vitrineHandlers;
+
+void SGRegisterVitrineURIHandler(BOOL (^handler)(NSURL *uri)) {
+    if (!handler) return;
+    if (!sg_vitrineHandlers) sg_vitrineHandlers = [NSMutableArray array];
+    [sg_vitrineHandlers addObject:[handler copy]];
+}
 
 id SGLinkDispatcher(void) {
     return sg_linkDispatcher;
@@ -16,6 +23,11 @@ id SGLinkDispatcher(void) {
 // [[SPTUBINavigationReason alloc] initWithSourceApplication:nil interactionID:<its interactionID>] and no handlers
 // (read off the 9.1.78 binary), so later versions get the same. A nil reason crashes: Swift reads it as an enum.
 BOOL SGOpenSpotifyURI(NSURL *uri) {
+    if ([uri.absoluteString hasPrefix:@"spotify:vitrine:"]) {
+        for (BOOL (^handler)(NSURL *) in sg_vitrineHandlers) {
+            if (handler(uri)) return YES;
+        }
+    }
     SPTLinkDispatcherImplementation *dispatcher = sg_linkDispatcher;
     if (!uri || !dispatcher) return NO;
     if ([dispatcher respondsToSelector:@selector(navigateToURI:options:interactionID:)]) {
@@ -74,6 +86,10 @@ static NSString *takerFor(id<NSFastEnumeration> handlers, NSURL *uri, NSUInteger
 SGLinkRoute SGSpotifyURIRoute(NSURL *uri, NSString **via) {
     if (via) *via = nil;
     if (!uri) return SGLinkRouteNone;
+    if ([uri.absoluteString hasPrefix:@"spotify:vitrine:youtube"]) {
+        if (via) *via = @"VitrineYouTube";
+        return SGLinkRouteOpens;
+    }
     id linkHandler = sg_send(sg_linkDispatcher, @"spotifyLinkHandler");
     id handlers = sg_send(sg_send(linkHandler, @"URISubtypeRegistry"), @"handlers");
     if (![handlers conformsToProtocol:@protocol(NSFastEnumeration)]) return SGLinkRouteUnknown;
@@ -186,9 +202,36 @@ static NSURL *rewrittenURI(NSString *raw) {
     return nil;
 }
 
+static NSURL *youtubeVitrineURI(NSURLComponents *parts) {
+    NSString *host = parts.host.lowercaseString;
+    if (!host.length) return nil;
+    BOOL isYT = [host isEqualToString:@"youtu.be"] || [host hasSuffix:@".youtube.com"] || [host isEqualToString:@"youtube.com"];
+    if (!isYT) return nil;
+    NSString *vid = nil;
+    if ([host isEqualToString:@"youtu.be"]) {
+        vid = [parts.path stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
+    } else if ([parts.path hasPrefix:@"/shorts/"] || [parts.path hasPrefix:@"/embed/"] || [parts.path hasPrefix:@"/live/"]) {
+        NSArray<NSString *> *segs = [parts.path componentsSeparatedByString:@"/"];
+        if (segs.count > 2) vid = segs[2];
+    } else {
+        for (NSURLQueryItem *q in parts.queryItems) {
+            if ([q.name isEqualToString:@"v"] && q.value.length >= 11) {
+                vid = q.value;
+                break;
+            }
+        }
+    }
+    if (vid.length >= 11) vid = [vid substringToIndex:11];
+    if (vid.length == 11) return [NSURL URLWithString:[@"spotify:vitrine:youtube:" stringByAppendingString:vid]];
+    return [NSURL URLWithString:@"spotify:vitrine:youtube"];
+}
+
 NSURL *SGSpotifyURIFromText(NSString *text) {
     NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!trimmed.length) return nil;
+    NSURLComponents *parts = [NSURLComponents componentsWithString:trimmed];
+    NSURL *yt = [parts.scheme.lowercaseString hasPrefix:@"http"] ? youtubeVitrineURI(parts) : nil;
+    if (yt) return yt;
     return rewrittenURI(trimmed) ?: [NSURL URLWithString:trimmed];
 }
 

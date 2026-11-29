@@ -5,6 +5,7 @@
 #import "Settings/SGPageStyle.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Redesigned/Search/Search.h"
+#import "Shared/Navigation/Links.h"
 #import "Shared/YouTube/SGYouTube.h"
 #import "SGRYouTubeMV.h"
 
@@ -315,6 +316,7 @@ static void ytLoadCellThumb(UIImageView *iv, NSURL *url, NSString *videoID) {
 #pragma mark - Standalone YouTube Search Sheet
 
 @interface SGRYouTubeSearchSheetController : UIViewController <UISearchBarDelegate>
+@property (nonatomic, copy) NSString *initialQuery;
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, strong) SGRYouTubeSearchResultsView *resultsView;
 @property (nonatomic, strong) dispatch_block_t pendingDebounce;
@@ -423,11 +425,16 @@ static void ytLoadCellThumb(UIImageView *iv, NSURL *url, NSString *videoID) {
         [_resultsView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [_resultsView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
     ]];
+
+    if (_initialQuery.length) {
+        _searchBar.text = _initialQuery;
+        [_resultsView runSearch:_initialQuery];
+    }
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (!_searchBar.text.length) {
+    if (!_searchBar.text.length && !_initialQuery.length) {
         [_searchBar becomeFirstResponder];
     }
 }
@@ -470,10 +477,15 @@ static void ytLoadCellThumb(UIImageView *iv, NSURL *url, NSString *videoID) {
 @end
 
 void SGRPresentYouTubeSearch(UIViewController *presenter) {
+    SGRPresentYouTubeSearchQuery(presenter, nil);
+}
+
+void SGRPresentYouTubeSearchQuery(UIViewController *presenter, NSString *initialQuery) {
     UIViewController *host = presenter ?: SGTopController();
     while (host.presentedViewController) host = host.presentedViewController;
     if (!host) return;
     SGRYouTubeSearchSheetController *vc = [SGRYouTubeSearchSheetController new];
+    vc.initialQuery = initialQuery;
     vc.modalPresentationStyle = UIModalPresentationPageSheet;
     UISheetPresentationController *sheet = vc.sheetPresentationController;
     if (sheet) {
@@ -787,6 +799,26 @@ static void layoutUnifiedHeader(UIViewController *headerVC) {
     if (!SGRedesignedUI()) return;
     SGYouTubeRegisterOpenSearchHandler(^(UIViewController *presenter) {
         SGRPresentYouTubeSearch(presenter);
+    });
+    SGRegisterVitrineURIHandler(^BOOL(NSURL *uri) {
+        NSString *abs = uri.absoluteString;
+        if (![abs hasPrefix:@"spotify:vitrine:youtube"]) return NO;
+        if ([abs hasPrefix:@"spotify:vitrine:youtube:"]) {
+            NSString *vid = [abs substringFromIndex:@"spotify:vitrine:youtube:".length];
+            if (vid.length >= 11) {
+                vid = [vid substringToIndex:11];
+                SGYouTubeCandidate *c = [SGYouTubeCandidate new];
+                c.videoID = vid;
+                c.title = vid;
+                c.channelName = @"YouTube";
+                c.thumbnailURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", vid]];
+                [[SGYouTubeTransport shared] playCandidate:c];
+                SGRPresentYouTubeFullPlayer();
+                return YES;
+            }
+        }
+        SGRPresentYouTubeSearch(nil);
+        return YES;
     });
     %init;
 }

@@ -202,6 +202,41 @@ void SGRShowGlass(UIView *shape, BOOL shown) {
     }
 }
 
+static void collectActiveEffectViews(UIView *view, NSMutableArray<UIVisualEffectView *> *out) {
+    if (!view) return;
+    if ([view isKindOfClass:UIVisualEffectView.class]) {
+        UIVisualEffectView *vev = (UIVisualEffectView *)view;
+        if (vev.effect) [out addObject:vev];
+    }
+    for (UIView *sub in view.subviews) {
+        collectActiveEffectViews(sub, out);
+    }
+}
+
+void SGRRebuildGlassIn(UIView *root) {
+    if (!root || !root.window) return;
+    NSMutableArray<UIVisualEffectView *> *views = [NSMutableArray array];
+    collectActiveEffectViews(root, views);
+    if (!views.count) return;
+    [UIView performWithoutAnimation:^{
+        for (UIVisualEffectView *vev in views) {
+            UIVisualEffect *cur = vev.effect;
+            if (!cur) continue;
+            id cornerCfg = [vev respondsToSelector:@selector(cornerConfiguration)] ? [(id)vev cornerConfiguration] : nil;
+            UIVisualEffect *fresh = [NSStringFromClass(cur.class) containsString:@"Glass"]
+                ? SGGlassEffect()
+                : [cur copy];
+            if (!fresh) fresh = cur;
+            vev.effect = nil;
+            vev.effect = fresh;
+            if (cornerCfg && [vev respondsToSelector:@selector(setCornerConfiguration:)]) {
+                [(id)vev setCornerConfiguration:cornerCfg];
+                vev.clipsToBounds = NO;
+            }
+        }
+    }];
+}
+
 #pragma mark - flat boxes and floating films
 
 // A box of Spotify's made a clear capsule for the glass that goes in it.
