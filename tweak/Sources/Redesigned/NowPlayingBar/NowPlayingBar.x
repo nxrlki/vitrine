@@ -30,6 +30,8 @@
 #import "Settings/SGMarquee.h"
 #import "NowPlayingBar.h"
 #import "Redesigned/Navbar/Navbar.h"
+#import "Redesigned/Pages/Pages.h"
+#import "Redesigned/Player/Player.h"
 
 static const CGFloat kCardRadius = 24;
 // The strip's pane is this much smaller than the strip at each end, so a gap parts it from the card's glass.
@@ -51,6 +53,10 @@ static void (^sg_layoutHook)(UIViewController *container, UIView *cardGlass);
 
 void SGRNowPlayingBarSetLayoutHook(void (^hook)(UIViewController *container, UIView *cardGlass)) {
     sg_layoutHook = [hook copy];
+}
+
+UIView *SGRNowPlayingBarGlassPane(void) {
+    return sg_cardGlass.window ? sg_cardGlass : nil;
 }
 
 CGRect SGRNowPlayingCardFrameIn(UIView *host, CGFloat *radius) {
@@ -534,6 +540,7 @@ void SGRNowPlayingBarFollowTabBar(void) {
     if (sg_layoutHook) sg_layoutHook(container, sg_cardGlass);
     SGRSnackbarFollowNowPlayingBar();
     SGRTooltipFollowNowPlayingBar();
+    SGRChatComposerFollowTabBar();
 }
 
 CGFloat SGRNowPlayingBarInlineShift(void) {
@@ -684,6 +691,9 @@ static void styleNowPlayingBar(UIViewController *container) {
     // frame stands for it, as before, since that box is padded.
     sg_trackFrame = card || strip ? trackFrame(bar, card, strip, stripFrame, container.view, &stripAbove) : CGRectNull;
     placeInline(container);
+    // Styling is scoped to the actual compact bar, never Spotify's identical
+    // controls at the top of a DJ request sheet (inPresented/inSheet above).
+    SGRPlayerAppleMiniConnectIn(bar);
     CGRect frame = trackFrame(bar, card, strip, stripFrame, container.view, &stripAbove);
     if (CGRectIsNull(frame)) return;
 
@@ -701,10 +711,14 @@ static void styleNowPlayingBar(UIViewController *container) {
     glass.frame = frame;
     SGShapeGlass(glass, radius, NO);
     // Dimmed as the tab bar's glass is, so the card's text and buttons stand out over a bright page (below iOS 26).
-    SGRDarkenGlass(glass, &kCardDimKey, radius, SGRBarDim);
+    BOOL legacyCapsule = SGRLegacyTabBarOn() && SGUseLegacyGlass();
+    // The iOS 18 fallback's mini player and tab platter should read as the
+    // same glass family; leave native iOS 26 and plain-blur behavior alone.
+    SGRDarkenGlass(glass, &kCardDimKey, radius, legacyCapsule ? 0.63 : SGRBarDim);
     placeStripGlass(container.view, strip, frame, stripAbove);
 
-    SGRGlassFilm(container.view, &kTintKey, glass, radius);
+    UIView *film = SGRGlassFilm(container.view, &kTintKey, glass, radius);
+    if (legacyCapsule && film) film.backgroundColor = [UIColor colorWithWhite:1 alpha:0.05];
     if (sg_layoutHook) sg_layoutHook(container, glass);
 
     static dispatch_once_t once;
@@ -717,6 +731,24 @@ static void styleNowPlayingBar(UIViewController *container) {
         SGLog(@"now playing card in a Jam: %@ at %@, strip %@ at %@ (bar %@)", card.class, NSStringFromCGRect(frame), strip.class,
               NSStringFromCGRect(SGFrameIn(strip, container.view)), NSStringFromCGRect(bar.frame));
     });
+}
+
+// The interactive opening may hold Spotify's transition snapshot over the
+// real inline NPV for several frames. Once the cancel lands, explicitly
+// restore the real Legacy Glass pane even if Spotify doesn't schedule another
+// layout pass (which otherwise leaves the artwork on an empty background).
+void SGRNowPlayingBarRestoreLegacyCard(void) {
+    UIViewController *container = sg_container;
+    if (!SGUseLegacyGlass() || !container.isViewLoaded || !container.view.window) return;
+    [UIView performWithoutAnimation:^{
+        styleNowPlayingBar(container);
+        UIView *glass = sg_cardGlass;
+        if (!glass || glass.superview != container.view) return;
+        glass.hidden = NO;
+        glass.alpha = 1;
+        glass.layer.opacity = 1;
+        SGRShowGlass(glass, YES);
+    }];
 }
 
 %hook _TtC18NowPlaying_BarImpl36NowPlayingBarContainerViewController
